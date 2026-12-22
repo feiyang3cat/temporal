@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/locks"
@@ -65,20 +66,7 @@ func Invoke(
 		request.Request.Execution.WorkflowId,
 		request.Request.Execution.RunId,
 	)
-	workflowLease, err := workflowConsistencyChecker.GetWorkflowLease(
-		ctx,
-		nil,
-		workflowKey,
-		locks.PriorityHigh,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		// Do not clear mutable state when query failed. Clear mutable state will fail other buffered pending queries.
-		// Note: QueryWorkflow should not alter mutable state, so it is safe to ignore error and not clear ms.
-		workflowLease.GetReleaseFn()(nil)
-	}()
+	req := request.GetRequest()
 	defer func() {
 		if retError != nil || resp.GetResponse() == nil {
 			return
@@ -101,42 +89,52 @@ func Invoke(
 		}
 	}()
 
+	preConditionResult, err := workflowConsistencyChecker.WorkflowPreConditionCheck(
+		ctx,
+		nil,
+		workflowKey,
+		chasm.WorkflowArchetypeID,
+		func(mutableState historyi.MutableState) any {
+			// TODO: Return a cached query result when the query consistency level allows it.
+			if resp, err := rejectQuery(req, mutableState); resp != nil || err != nil {
+				mutableState.SetContextMetadata(ctx)
+				return &queryPreConditionResult{resp: resp, err: err}
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if result, ok := preConditionResult.(*queryPreConditionResult); ok {
+		return result.resp, result.err
+	}
+
+	workflowLease, err := workflowConsistencyChecker.GetWorkflowLease(
+		ctx,
+		nil,
+		workflowKey,
+		locks.PriorityHigh,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		// Do not clear mutable state when query failed. Clear mutable state will fail other buffered pending queries.
+		// Note: QueryWorkflow should not alter mutable state, so it is safe to ignore error and not clear ms.
+		workflowLease.GetReleaseFn()(nil)
+	}()
+
 	// Context metadata is automatically set during mutable state transaction close for operations that mutate state.
 	// Since QueryWorkflow is readonly and never closes the transaction, we explicitly call SetContextMetadata
 	// here to ensure successful requests have workflow metadata populated in the context.
 	workflowLease.GetMutableState().SetContextMetadata(ctx)
 
-	req := request.GetRequest()
 	_, mutableStateStatus := workflowLease.GetMutableState().GetWorkflowStateStatus()
 	scope = scope.WithTags(metrics.StringTag("workflow_status", mutableStateStatus.String()))
-	if mutableStateStatus != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING && req.QueryRejectCondition != enumspb.QUERY_REJECT_CONDITION_NONE {
-		notOpenReject := req.GetQueryRejectCondition() == enumspb.QUERY_REJECT_CONDITION_NOT_OPEN
-		notCompletedCleanlyReject := req.GetQueryRejectCondition() == enumspb.QUERY_REJECT_CONDITION_NOT_COMPLETED_CLEANLY && mutableStateStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-		if notOpenReject || notCompletedCleanlyReject {
-			return &historyservice.QueryWorkflowResponse{
-				Response: &workflowservice.QueryWorkflowResponse{
-					QueryRejected: &querypb.QueryRejected{
-						Status: mutableStateStatus,
-					},
-				},
-			}, nil
-		}
-	}
-	// If workflow is paused, return query rejected with PAUSED status.
-	if mutableStateStatus == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED {
-		return &historyservice.QueryWorkflowResponse{
-			Response: &workflowservice.QueryWorkflowResponse{
-				QueryRejected: &querypb.QueryRejected{
-					Status: enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED,
-				},
-			},
-		}, nil
-	}
-
 	mutableState := workflowLease.GetMutableState()
-	if !mutableState.IsWorkflowExecutionRunning() && !mutableState.HasCompletedAnyWorkflowTask() {
-		// Workflow was closed before WorkflowTaskStarted event. In this case query will fail.
-		return nil, consts.ErrWorkflowClosedBeforeWorkflowTaskStarted
+	if resp, err := rejectQuery(req, mutableState); resp != nil || err != nil {
+		return resp, err
 	}
 
 	if !mutableState.HadOrHasWorkflowTask() {
@@ -304,6 +302,47 @@ func Invoke(
 		metrics.ConsistentQueryTimeoutCount.With(scope).Record(1)
 		return nil, ctx.Err()
 	}
+}
+
+type queryPreConditionResult struct {
+	resp *historyservice.QueryWorkflowResponse
+	err  error
+}
+
+func rejectQuery(
+	req *workflowservice.QueryWorkflowRequest,
+	mutableState historyi.MutableState,
+) (*historyservice.QueryWorkflowResponse, error) {
+	_, mutableStateStatus := mutableState.GetWorkflowStateStatus()
+	if mutableStateStatus != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING && req.QueryRejectCondition != enumspb.QUERY_REJECT_CONDITION_NONE {
+		notOpenReject := req.GetQueryRejectCondition() == enumspb.QUERY_REJECT_CONDITION_NOT_OPEN
+		notCompletedCleanlyReject := req.GetQueryRejectCondition() == enumspb.QUERY_REJECT_CONDITION_NOT_COMPLETED_CLEANLY && mutableStateStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		if notOpenReject || notCompletedCleanlyReject {
+			return &historyservice.QueryWorkflowResponse{
+				Response: &workflowservice.QueryWorkflowResponse{
+					QueryRejected: &querypb.QueryRejected{
+						Status: mutableStateStatus,
+					},
+				},
+			}, nil
+		}
+	}
+	// If workflow is paused, return query rejected with PAUSED status.
+	if mutableStateStatus == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED {
+		return &historyservice.QueryWorkflowResponse{
+			Response: &workflowservice.QueryWorkflowResponse{
+				QueryRejected: &querypb.QueryRejected{
+					Status: enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED,
+				},
+			},
+		}, nil
+	}
+
+	if !mutableState.IsWorkflowExecutionRunning() && !mutableState.HasCompletedAnyWorkflowTask() {
+		// Workflow was closed before WorkflowTaskStarted event. In this case query will fail.
+		return nil, consts.ErrWorkflowClosedBeforeWorkflowTaskStarted
+	}
+	return nil, nil
 }
 
 func queryWillTimeoutsBeforeFirstWorkflowTaskStart(

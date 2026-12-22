@@ -57,6 +57,16 @@ type (
 			archetypeID chasm.ArchetypeID,
 			lockPriority locks.Priority,
 		) (historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, error)
+
+		// GetOrCreateChasmExecutionWithReadLock requires a run ID. Callers must treat the context as
+		// read-only and load its state with LoadMutableStateToCache.
+		GetOrCreateChasmExecutionWithReadLock(
+			ctx context.Context,
+			shardContext historyi.ShardContext,
+			namespaceID namespace.ID,
+			execution *commonpb.WorkflowExecution,
+			archetypeID chasm.ArchetypeID,
+		) (historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, error)
 	}
 
 	cacheImpl struct {
@@ -305,37 +315,14 @@ func (c *cacheImpl) getOrCreateWorkflowExecutionInternal(
 		archetypeID = chasm.WorkflowArchetypeID
 	}
 
-	cacheKey := Key{
-		WorkflowKey: definition.NewWorkflowKey(namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
-		ArchetypeID: archetypeID,
-		ShardUUID:   shardContext.GetOwner(),
-	}
-	item, cacheHit := c.Get(cacheKey).(*cacheItem)
-	if !cacheHit {
-		metrics.CacheMissCounter.With(handler).Record(1)
-		workflowCtx := workflow.NewContext(
-			shardContext.GetConfig(),
-			cacheKey.WorkflowKey,
-			archetypeID,
-			shardContext.GetLogger(),
-			shardContext.GetThrottledLogger(),
-			shardContext.GetMetricsHandler(),
-			c.paginationLimiter,
-			c.testHooks,
-		)
-
-		value := newCacheItem(shardContext.GetShardID(), workflowCtx, shardContext.GetFinalizer())
-		existing, err := c.PutIfNotExist(cacheKey, value)
-		if err != nil {
-			metrics.CacheFailures.With(handler).Record(1)
-			return nil, nil, err
-		}
-		//nolint:revive
-		item = existing.(*cacheItem)
+	cacheKey, item, err := c.getOrCreateCacheItem(shardContext, namespaceID, execution, archetypeID, handler)
+	if err != nil {
+		return nil, nil, err
 	}
 	workflowCtx := item.wfContext
 
-	if err := c.lockWorkflowExecution(ctx, workflowCtx, cacheKey, lockPriority); err != nil {
+	lockFn := func(ctx context.Context) error { return workflowCtx.Lock(ctx, lockPriority) }
+	if err := c.lockWorkflowExecution(ctx, cacheKey, lockFn); err != nil {
 		metrics.CacheFailures.With(handler).Record(1)
 		metrics.AcquireLockFailedCounter.With(handler).Record(1)
 		return nil, nil, err
@@ -347,11 +334,98 @@ func (c *cacheImpl) getOrCreateWorkflowExecutionInternal(
 	return workflowCtx, releaseFunc, nil
 }
 
+func (c *cacheImpl) GetOrCreateChasmExecutionWithReadLock(
+	ctx context.Context,
+	shardContext historyi.ShardContext,
+	namespaceID namespace.ID,
+	execution *commonpb.WorkflowExecution,
+	archetypeID chasm.ArchetypeID,
+) (historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, error) {
+	if err := c.validateWorkflowID(execution.GetWorkflowId()); err != nil {
+		return nil, nil, err
+	}
+	if uuid.Validate(execution.GetRunId()) != nil {
+		return nil, nil, serviceerror.NewInvalidArgument("RunId is not valid UUID.")
+	}
+
+	handler := shardContext.GetMetricsHandler().WithTags(
+		metrics.OperationTag(metrics.HistoryCacheGetOrCreateScope),
+		metrics.CacheTypeTag(metrics.MutableStateCacheTypeTagValue),
+		metrics.NamespaceIDTag(namespaceID.String()),
+	)
+	metrics.CacheRequests.With(handler).Record(1)
+	start := time.Now()
+	defer func() { metrics.CacheLatency.With(handler).Record(time.Since(start)) }()
+
+	cacheKey, item, err := c.getOrCreateCacheItem(shardContext, namespaceID, execution, archetypeID, handler)
+	if err != nil {
+		return nil, nil, err
+	}
+	workflowCtx := item.wfContext
+	if err := c.lockWorkflowExecution(ctx, cacheKey, workflowCtx.RLock); err != nil {
+		metrics.CacheFailures.With(handler).Record(1)
+		metrics.AcquireLockFailedCounter.With(handler).Record(1)
+		return nil, nil, err
+	}
+
+	metrics.ContextCounterAdd(ctx, metrics.HistoryWorkflowExecutionCacheLatency.Name(),
+		time.Since(start).Nanoseconds())
+
+	acquireTime := time.Now()
+	status := cacheNotReleased
+	// A reader cannot clear the context or measure its size: other readers may be loading the state.
+	releaseFunc := func(error) {
+		if atomic.CompareAndSwapInt32(&status, cacheNotReleased, cacheReleased) {
+			metrics.HistoryWorkflowExecutionCacheLockHoldDuration.With(handler).Record(time.Since(acquireTime))
+			workflowCtx.RUnlock()
+			c.Release(cacheKey)
+		}
+	}
+	return workflowCtx, releaseFunc, nil
+}
+
+func (c *cacheImpl) getOrCreateCacheItem(
+	shardContext historyi.ShardContext,
+	namespaceID namespace.ID,
+	execution *commonpb.WorkflowExecution,
+	archetypeID chasm.ArchetypeID,
+	handler metrics.Handler,
+) (Key, *cacheItem, error) {
+	cacheKey := Key{
+		WorkflowKey: definition.NewWorkflowKey(namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
+		ArchetypeID: archetypeID,
+		ShardUUID:   shardContext.GetOwner(),
+	}
+	item, cacheHit := c.Get(cacheKey).(*cacheItem)
+	if cacheHit {
+		return cacheKey, item, nil
+	}
+	metrics.CacheMissCounter.With(handler).Record(1)
+	workflowCtx := workflow.NewContext(
+		shardContext.GetConfig(),
+		cacheKey.WorkflowKey,
+		archetypeID,
+		shardContext.GetLogger(),
+		shardContext.GetThrottledLogger(),
+		shardContext.GetMetricsHandler(),
+		c.paginationLimiter,
+		c.testHooks,
+	)
+
+	value := newCacheItem(shardContext.GetShardID(), workflowCtx, shardContext.GetFinalizer())
+	existing, err := c.PutIfNotExist(cacheKey, value)
+	if err != nil {
+		metrics.CacheFailures.With(handler).Record(1)
+		return Key{}, nil, err
+	}
+	//nolint:revive
+	return cacheKey, existing.(*cacheItem), nil
+}
+
 func (c *cacheImpl) lockWorkflowExecution(
 	ctx context.Context,
-	workflowCtx historyi.WorkflowContext,
 	cacheKey Key,
-	lockPriority locks.Priority,
+	lockFn func(context.Context) error,
 ) error {
 	// skip if there is no deadline
 	if deadline, ok := ctx.Deadline(); ok {
@@ -371,7 +445,7 @@ func (c *cacheImpl) lockWorkflowExecution(
 		}
 	}
 
-	if err := workflowCtx.Lock(ctx, lockPriority); err != nil {
+	if err := lockFn(ctx); err != nil {
 		// ctx is done before lock can be acquired
 		c.Release(cacheKey)
 		return consts.ErrResourceExhaustedBusyWorkflow

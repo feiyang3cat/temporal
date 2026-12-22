@@ -102,10 +102,11 @@ func (u *Updater) Invoke(
 		u.req.Request.WorkflowExecution.RunId,
 	)
 
-	err := api.GetAndUpdateWorkflowWithNew(
+	preConditionResult, err := api.GetAndUpdateWorkflowWithPreCondition(
 		ctx,
 		nil,
 		wfKey,
+		u.preCondition,
 		func(lease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
 			return u.ApplyRequestWithLease(ctx, lease)
 		},
@@ -113,9 +114,11 @@ func (u *Updater) Invoke(
 		u.shardCtx,
 		u.workflowConsistencyChecker,
 	)
-
 	if err != nil {
 		return nil, err
+	}
+	if preConditionErr, ok := preConditionResult.(error); ok {
+		return nil, preConditionErr
 	}
 	return u.OnSuccess(ctx)
 }
@@ -201,14 +204,69 @@ func (u *Updater) ApplyRequest(
 	return action, nil
 }
 
+func (u *Updater) preCondition(ms historyi.MutableState) any {
+	if err := u.validateFirstExecutionRunID(ms); err != nil {
+		return err
+	}
+	if !ms.IsWorkflowExecutionRunning() {
+		// TODO: Return the outcome of an existing Update from a cache in mutable state.
+		return nil
+	}
+	if err := u.rejectUpdateOnRunningWorkflow(ms, ms.GetWorkflowKey()); err != nil {
+		return err
+	}
+	// TODO: Return the stage of an already admitted Update from a cache in mutable state.
+	return nil
+}
+
+func (u *Updater) validateFirstExecutionRunID(ms historyi.MutableState) error {
+	if u.req.GetRequest().GetFirstExecutionRunId() != "" &&
+		ms.GetExecutionInfo().GetFirstExecutionRunId() != u.req.GetRequest().GetFirstExecutionRunId() {
+		return consts.ErrWorkflowExecutionNotFound
+	}
+	return nil
+}
+
+func (u *Updater) rejectUpdateOnRunningWorkflow(ms historyi.MutableState, wfKey definition.WorkflowKey) error {
+	// We don't accept the request to update the workflow if the workflow is paused.
+	if ms.IsWorkflowExecutionStatusPaused() {
+		return serviceerror.NewFailedPrecondition("Workflow is paused. Cannot update the workflow.")
+	}
+
+	if ms.GetExecutionInfo().WorkflowTaskAttempt >= failUpdateWorkflowTaskAttemptCount {
+		// If workflow task is constantly failing, the update to that workflow will also fail.
+		// Additionally, workflow update can't "fix" workflow state because updates (delivered with messages)
+		// are applied after events.
+		// Failing API call fast here to prevent wasting resources for an update that will fail.
+		u.shardCtx.GetLogger().Info("Fail update fast due to WorkflowTask in failed state.",
+			tag.WorkflowNamespace(u.req.Request.Namespace),
+			tag.WorkflowNamespaceID(wfKey.NamespaceID),
+			tag.WorkflowID(wfKey.WorkflowID),
+			tag.WorkflowRunID(wfKey.RunID))
+		return serviceerror.NewWorkflowNotReady("Unable to perform workflow execution update due to Workflow Task in failed state.")
+	}
+
+	// If workflow attempted to close itself on previous WFT completion,
+	// and has another WFT running, which most likely will try to complete workflow again,
+	// then don't admit new updates.
+	if ms.IsWorkflowCloseAttempted() && ms.HasStartedWorkflowTask() {
+		u.shardCtx.GetLogger().Info("Fail update because workflow is closing.",
+			tag.WorkflowNamespace(u.req.Request.Namespace),
+			tag.WorkflowNamespaceID(wfKey.NamespaceID),
+			tag.WorkflowID(wfKey.WorkflowID),
+			tag.WorkflowRunID(wfKey.RunID))
+		return consts.ErrWorkflowClosing
+	}
+	return nil
+}
+
 func (u *Updater) applyRequest(
 	ctx context.Context,
 	updateReg update.Registry,
 	ms historyi.MutableState,
 ) (*api.UpdateWorkflowAction, error) {
-	if u.req.GetRequest().GetFirstExecutionRunId() != "" &&
-		ms.GetExecutionInfo().GetFirstExecutionRunId() != u.req.GetRequest().GetFirstExecutionRunId() {
-		return nil, consts.ErrWorkflowExecutionNotFound
+	if err := u.validateFirstExecutionRunID(ms); err != nil {
+		return nil, err
 	}
 
 	u.wfKey = ms.GetWorkflowKey()
@@ -224,34 +282,8 @@ func (u *Updater) applyRequest(
 		return nil, consts.ErrWorkflowCompleted
 	}
 
-	// We don't accept the request to update the workflow if the workflow is paused.
-	if ms.IsWorkflowExecutionStatusPaused() {
-		return nil, serviceerror.NewFailedPrecondition("Workflow is paused. Cannot update the workflow.")
-	}
-
-	if ms.GetExecutionInfo().WorkflowTaskAttempt >= failUpdateWorkflowTaskAttemptCount {
-		// If workflow task is constantly failing, the update to that workflow will also fail.
-		// Additionally, workflow update can't "fix" workflow state because updates (delivered with messages)
-		// are applied after events.
-		// Failing API call fast here to prevent wasting resources for an update that will fail.
-		u.shardCtx.GetLogger().Info("Fail update fast due to WorkflowTask in failed state.",
-			tag.WorkflowNamespace(u.req.Request.Namespace),
-			tag.WorkflowNamespaceID(u.wfKey.NamespaceID),
-			tag.WorkflowID(u.wfKey.WorkflowID),
-			tag.WorkflowRunID(u.wfKey.RunID))
-		return nil, serviceerror.NewWorkflowNotReady("Unable to perform workflow execution update due to Workflow Task in failed state.")
-	}
-
-	// If workflow attempted to close itself on previous WFT completion,
-	// and has another WFT running, which most likely will try to complete workflow again,
-	// then don't admit new updates.
-	if ms.IsWorkflowCloseAttempted() && ms.HasStartedWorkflowTask() {
-		u.shardCtx.GetLogger().Info("Fail update because workflow is closing.",
-			tag.WorkflowNamespace(u.req.Request.Namespace),
-			tag.WorkflowNamespaceID(u.wfKey.NamespaceID),
-			tag.WorkflowID(u.wfKey.WorkflowID),
-			tag.WorkflowRunID(u.wfKey.RunID))
-		return nil, consts.ErrWorkflowClosing
+	if err := u.rejectUpdateOnRunningWorkflow(ms, u.wfKey); err != nil {
+		return nil, err
 	}
 
 	if err := validateCallbacks(ctx, updateReg, ms, updateRequest); err != nil {

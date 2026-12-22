@@ -108,6 +108,80 @@ func (s *workflowConsistencyCheckerSuite) TestGetWorkflowContextValidatedByCheck
 	s.Equal(mutableState, workflowLease.GetMutableState())
 	s.False(released)
 }
+func (s *workflowConsistencyCheckerSuite) TestWorkflowPreConditionCheck() {
+	ctx := context.Background()
+	workflowKey := definition.NewWorkflowKey(s.namespaceID, s.workflowID, s.currentRunID)
+	execution := &commonpb.WorkflowExecution{WorkflowId: s.workflowID, RunId: s.currentRunID}
+	handlerResult := "reject"
+
+	s.Run("nil handler", func() {
+		result, err := s.checker.WorkflowPreConditionCheck(ctx, nil, workflowKey, chasm.WorkflowArchetypeID, nil)
+		s.NoError(err)
+		s.Nil(result)
+	})
+
+	s.Run("no run ID", func() {
+		noRunKey := definition.NewWorkflowKey(s.namespaceID, s.workflowID, "")
+		result, err := s.checker.WorkflowPreConditionCheck(ctx, nil, noRunKey, chasm.WorkflowArchetypeID, func(historyi.MutableState) any {
+			s.Fail("handler must not run")
+			return nil
+		})
+		s.NoError(err)
+		s.Nil(result)
+	})
+
+	s.Run("runs handler under read lock", func() {
+		wfContext := historyi.NewMockWorkflowContext(s.controller)
+		mutableState := historyi.NewMockMutableState(s.controller)
+		released := false
+		s.workflowCache.EXPECT().GetOrCreateChasmExecutionWithReadLock(
+			ctx, s.shardContext, namespace.ID(s.namespaceID), protomock.Eq(execution), chasm.WorkflowArchetypeID,
+		).Return(wfContext, func(error) { released = true }, nil)
+		wfContext.EXPECT().LoadMutableStateToCache(ctx, s.shardContext).Return(mutableState, nil)
+
+		result, err := s.checker.WorkflowPreConditionCheck(ctx, nil, workflowKey, chasm.WorkflowArchetypeID, func(ms historyi.MutableState) any {
+			s.Same(mutableState, ms)
+			s.False(released)
+			return handlerResult
+		})
+		s.NoError(err)
+		s.Equal(handlerResult, result)
+		s.True(released)
+	})
+
+	s.Run("lock error", func() {
+		lockErr := serviceerror.NewResourceExhausted(0, "busy")
+		s.workflowCache.EXPECT().GetOrCreateChasmExecutionWithReadLock(
+			ctx, s.shardContext, namespace.ID(s.namespaceID), protomock.Eq(execution), chasm.WorkflowArchetypeID,
+		).Return(nil, nil, lockErr)
+
+		result, err := s.checker.WorkflowPreConditionCheck(ctx, nil, workflowKey, chasm.WorkflowArchetypeID, func(historyi.MutableState) any {
+			s.Fail("handler must not run")
+			return nil
+		})
+		s.ErrorIs(err, lockErr)
+		s.Nil(result)
+	})
+
+	s.Run("load error", func() {
+		wfContext := historyi.NewMockWorkflowContext(s.controller)
+		loadErr := serviceerror.NewNotFound("not found")
+		released := false
+		s.workflowCache.EXPECT().GetOrCreateChasmExecutionWithReadLock(
+			ctx, s.shardContext, namespace.ID(s.namespaceID), protomock.Eq(execution), chasm.WorkflowArchetypeID,
+		).Return(wfContext, func(error) { released = true }, nil)
+		wfContext.EXPECT().LoadMutableStateToCache(ctx, s.shardContext).Return(nil, loadErr)
+
+		result, err := s.checker.WorkflowPreConditionCheck(ctx, nil, workflowKey, chasm.WorkflowArchetypeID, func(historyi.MutableState) any {
+			s.Fail("handler must not run")
+			return nil
+		})
+		s.ErrorIs(err, loadErr)
+		s.Nil(result)
+		s.True(released)
+	})
+}
+
 func (s *workflowConsistencyCheckerSuite) TestGetCurrentRunID_Success() {
 	ctx := context.Background()
 

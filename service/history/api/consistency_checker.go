@@ -24,6 +24,9 @@ var _ WorkflowConsistencyChecker = (*WorkflowConsistencyCheckerImpl)(nil)
 type (
 	MutableStateConsistencyPredicate func(mutableState historyi.MutableState) bool
 
+	// WorkflowPreConditionHandler runs under the workflow read lock and must not modify mutableState.
+	WorkflowPreConditionHandler func(mutableState historyi.MutableState) any
+
 	WorkflowConsistencyChecker interface {
 		GetWorkflowCache() wcache.Cache
 		GetCurrentWorkflowRunID(
@@ -71,6 +74,14 @@ type (
 			archetypeID chasm.ArchetypeID,
 			lockPriority locks.Priority,
 		) (WorkflowLease, error)
+
+		WorkflowPreConditionCheck(
+			ctx context.Context,
+			reqClock *clockspb.VectorClock,
+			workflowKey definition.WorkflowKey,
+			archetypeID chasm.ArchetypeID,
+			handler WorkflowPreConditionHandler,
+		) (any, error)
 	}
 
 	WorkflowConsistencyCheckerImpl struct {
@@ -169,6 +180,45 @@ func (c *WorkflowConsistencyCheckerImpl) GetChasmLeaseWithConsistencyCheck(
 	lockPriority locks.Priority,
 ) (WorkflowLease, error) {
 	return c.getWorkflowLeaseImpl(ctx, reqClock, consistencyPredicate, workflowKey, archetypeID, lockPriority)
+}
+
+// WorkflowPreConditionCheck lets an operation that takes the workflow lock end early from a read-only look
+// at the mutable state, without waiting for the write lock. A non-nil result means the caller should end
+// the request with it. It returns nil without running handler when handler is nil or workflowKey has no run ID.
+func (c *WorkflowConsistencyCheckerImpl) WorkflowPreConditionCheck(
+	ctx context.Context,
+	reqClock *clockspb.VectorClock,
+	workflowKey definition.WorkflowKey,
+	archetypeID chasm.ArchetypeID,
+	handler WorkflowPreConditionHandler,
+) (any, error) {
+	if handler == nil || workflowKey.RunID == "" {
+		return nil, nil
+	}
+	if err := c.clockConsistencyCheck(ctx, reqClock); err != nil {
+		return nil, err
+	}
+
+	wfContext, release, err := c.workflowCache.GetOrCreateChasmExecutionWithReadLock(
+		ctx,
+		c.shardContext,
+		namespace.ID(workflowKey.NamespaceID),
+		&commonpb.WorkflowExecution{
+			WorkflowId: workflowKey.WorkflowID,
+			RunId:      workflowKey.RunID,
+		},
+		archetypeID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer release(nil)
+
+	mutableState, err := wfContext.LoadMutableStateToCache(ctx, c.shardContext)
+	if err != nil {
+		return nil, err
+	}
+	return handler(mutableState), nil
 }
 
 func (c *WorkflowConsistencyCheckerImpl) getWorkflowLeaseImpl(
