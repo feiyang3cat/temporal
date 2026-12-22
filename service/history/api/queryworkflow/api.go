@@ -95,12 +95,15 @@ func Invoke(
 		workflowKey,
 		chasm.WorkflowArchetypeID,
 		func(mutableState historyi.MutableState) any {
-			// TODO: Return a cached query result when the query consistency level allows it.
-			if resp, err := rejectQuery(req, mutableState); resp != nil || err != nil {
-				mutableState.SetContextMetadata(ctx)
-				return &queryPreConditionResult{resp: resp, err: err}
+			resp, err := rejectQuery(req, mutableState)
+			if resp == nil && err == nil {
+				resp = cachedQueryResponse(req, mutableState)
 			}
-			return nil
+			if resp == nil && err == nil {
+				return nil
+			}
+			mutableState.SetContextMetadata(ctx)
+			return &queryPreConditionResult{resp: resp, err: err}
 		},
 	)
 	if err != nil {
@@ -343,6 +346,28 @@ func rejectQuery(
 		return nil, consts.ErrWorkflowClosedBeforeWorkflowTaskStarted
 	}
 	return nil, nil
+}
+
+// cachedQueryResponse answers a query without arguments from the answers reported on the last
+// workflow task completion.
+func cachedQueryResponse(
+	req *workflowservice.QueryWorkflowRequest,
+	mutableState historyi.MutableState,
+) *historyservice.QueryWorkflowResponse {
+	query := req.GetQuery()
+	if len(query.GetQueryArgs().GetPayloads()) > 0 {
+		return nil
+	}
+	for _, entry := range mutableState.GetExecutionInfo().GetQueryCache() {
+		if entry.GetQueryType() == query.GetQueryType() {
+			return &historyservice.QueryWorkflowResponse{
+				Response: &workflowservice.QueryWorkflowResponse{
+					QueryResult: common.CloneProto(entry.GetAnswer()),
+				},
+			}
+		}
+	}
+	return nil
 }
 
 func queryWillTimeoutsBeforeFirstWorkflowTaskStart(

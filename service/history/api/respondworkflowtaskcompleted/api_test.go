@@ -539,6 +539,44 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestForceCreateNewWorkflowTaskOnPaus
 	})
 }
 
+func (s *WorkflowTaskCompletedHandlerSuite) TestQueryCache() {
+	oldEntry := &querypb.QueryCacheEntry{QueryType: "old", Answer: payloads.EncodeString("old")}
+	newEntry := &querypb.QueryCacheEntry{QueryType: "new", Answer: payloads.EncodeString("new")}
+	for _, tc := range []struct {
+		name     string
+		reported []*querypb.QueryCacheEntry
+	}{
+		{name: "replaces the previous entries", reported: []*querypb.QueryCacheEntry{newEntry}},
+		{name: "empty report clears the entries"},
+	} {
+		s.Run(tc.name, func() {
+			tv := testvars.New(s.T())
+			tv = tv.WithRunID(tv.Any().RunID())
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+			wfContext, serializedTaskToken := s.createStartedWorkflowWithStartedWFT(tv)
+			wfContext.(*workflow.ContextImpl).MutableState.GetExecutionInfo().QueryCache = []*querypb.QueryCacheEntry{oldEntry}
+
+			var persisted *persistence.UpdateWorkflowExecutionRequest
+			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+					persisted = request
+					return tests.UpdateWorkflowExecutionResponse, nil
+				})
+
+			_, err := s.workflowTaskCompletedHandler.Invoke(metrics.AddMetricsContext(context.Background()), &historyservice.RespondWorkflowTaskCompletedRequest{
+				NamespaceId: tv.NamespaceID().String(),
+				CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+					TaskToken:  serializedTaskToken,
+					Identity:   tv.Any().String(),
+					QueryCache: tc.reported,
+				},
+			})
+			s.NoError(err)
+			s.Equal(tc.reported, persisted.UpdateWorkflowMutation.ExecutionInfo.GetQueryCache())
+		})
+	}
+}
+
 func (s *WorkflowTaskCompletedHandlerSuite) TestVersioningBehaviorNormalization() {
 	for _, tc := range []struct {
 		name              string

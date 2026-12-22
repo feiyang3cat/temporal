@@ -14,6 +14,7 @@ import "temporal/api/enums/v1/workflow.proto";
 import "temporal/api/failure/v1/message.proto";
 import "temporal/api/history/v1/message.proto";
 import "temporal/api/nexus/v1/message.proto";
+import "temporal/api/query/v1/message.proto";
 import "temporal/api/worker/v1/message.proto";
 import "temporal/api/workflow/v1/message.proto";
 import "temporal/server/api/clock/v1/message.proto";
@@ -341,6 +342,9 @@ message WorkflowExecutionInfo {
 
   // The workflow's session binding. Unset when the workflow is not bound to a worker.
   SessionState session_state = 120;
+
+  // Answers to queries without arguments, reported on the last workflow task completion.
+  repeated temporal.api.query.v1.QueryCacheEntry query_cache = 122;
 }
 
 // Note: This is experimental and could change in the near future.
