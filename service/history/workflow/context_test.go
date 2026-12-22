@@ -1031,6 +1031,84 @@ func (s *contextSuite) TestLoadMutableState_SpeculativeChasmTransitionSameFailov
 	s.Same(mockMutableState, ms)
 }
 
+func (s *contextSuite) TestLoadMutableStateToCacheSharesColdLoad() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		const persistedVersion = 42
+		readStarted := make(chan struct{})
+		finishRead := make(chan struct{})
+		s.mockShard.Resource.ExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), &persistence.GetWorkflowExecutionRequest{
+			ShardID:     s.mockShard.GetShardID(),
+			NamespaceID: tests.WorkflowKey.NamespaceID,
+			WorkflowID:  tests.WorkflowKey.WorkflowID,
+			RunID:       tests.WorkflowKey.RunID,
+			ArchetypeID: chasm.WorkflowArchetypeID,
+		}).DoAndReturn(func(context.Context, *persistence.GetWorkflowExecutionRequest) (*persistence.GetWorkflowExecutionResponse, error) {
+			close(readStarted)
+			<-finishRead
+			return &persistence.GetWorkflowExecutionResponse{
+				State: &persistencespb.WorkflowMutableState{
+					ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+						NamespaceId: tests.WorkflowKey.NamespaceID,
+						WorkflowId:  tests.WorkflowKey.WorkflowID,
+						VersionHistories: &historyspb.VersionHistories{
+							Histories: []*historyspb.VersionHistory{{
+								Items: []*historyspb.VersionHistoryItem{{EventId: 1, Version: persistedVersion}},
+							}},
+						},
+					},
+					ExecutionState: &persistencespb.WorkflowExecutionState{RunId: tests.WorkflowKey.RunID},
+					NextEventId:    2,
+				},
+			}, nil
+		})
+
+		workflowContext := s.workflowContext
+		type loadResult struct {
+			state historyi.MutableState
+			err   error
+		}
+		results := make(chan loadResult, 2)
+		load := func() {
+			if err := workflowContext.RLock(t.Context()); err != nil {
+				results <- loadResult{err: err}
+				return
+			}
+			defer workflowContext.RUnlock()
+			state, err := workflowContext.LoadMutableStateToCache(t.Context(), s.mockShard)
+			results <- loadResult{state: state, err: err}
+		}
+		go load()
+		<-readStarted
+		go load()
+		synctest.Wait()
+		close(finishRead)
+		synctest.Wait()
+
+		require.Len(t, results, 2)
+		first, second := <-results, <-results
+		require.NoError(t, first.err)
+		require.NoError(t, second.err)
+		require.Same(t, first.state, second.state)
+		require.Same(t, workflowContext.MutableState, first.state)
+		require.Equal(t, common.EmptyVersion, first.state.(*MutableStateImpl).currentVersion)
+	})
+}
+
+func (s *contextSuite) TestLoadMutableStateToCacheLeavesStaleStateForWriter() {
+	ctx := s.T().Context()
+	failoverVersion := tests.LocalNamespaceEntry.FailoverVersion(tests.WorkflowID)
+	cachedState := s.newContextWithSpeculativeMutableState(failoverVersion + 1)
+	readErr := serviceerror.NewUnavailable("read failed")
+	s.mockShard.Resource.ExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, readErr)
+
+	s.NoError(s.workflowContext.RLock(ctx))
+	defer s.workflowContext.RUnlock()
+	state, err := s.workflowContext.LoadMutableStateToCache(ctx, s.mockShard)
+	s.ErrorIs(err, readErr)
+	s.Nil(state)
+	s.Same(cachedState, s.workflowContext.MutableState)
+}
+
 func (s *contextSuite) TestLoadMutableState_SpeculativeChasmTransitionFailoverVersionChanged() {
 	failoverVersion := tests.LocalNamespaceEntry.FailoverVersion(tests.WorkflowID)
 	mockMutableState := s.newContextWithSpeculativeMutableState(failoverVersion + 1)

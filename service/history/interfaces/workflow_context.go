@@ -27,6 +27,9 @@ type (
 		GetArchetypeID() chasm.ArchetypeID
 
 		LoadMutableState(ctx context.Context, shardContext ShardContext) (MutableState, error)
+		// LoadMutableStateToCache can be called with the read or write lock held. It does not start a transaction.
+		// Callers must treat the returned state as read-only and use it only while holding the lock.
+		LoadMutableStateToCache(ctx context.Context, shardContext ShardContext) (MutableState, error)
 		LoadExecutionStats(ctx context.Context, shardContext ShardContext) (*persistencespb.ExecutionStats, error)
 		Clear()
 
@@ -35,7 +38,7 @@ type (
 		TryLock(lockPriority locks.Priority) bool
 		Unlock()
 
-		// RLock acquires shared access for operations that do not mutate the context.
+		// RLock acquires shared access for read-only operations.
 		// LoadMutableState can start a transaction and requires exclusive access.
 		RLock(ctx context.Context) error
 		RUnlock()
