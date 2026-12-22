@@ -5782,6 +5782,7 @@ func (s *engineSuite) TestReapplyEvents_ResetWorkflow() {
 }
 
 func (s *engineSuite) TestEagerWorkflowStart_DoesNotCreateTransferTask() {
+	s.expectNoCurrentRunForStartPreCondition()
 	var recordedTasks []tasks.Task
 	serializationContext := &nexuspb.PropagatedSerializationContext{
 		Endpoint:  "endpoint",
@@ -5827,6 +5828,7 @@ func (s *engineSuite) TestEagerWorkflowStart_DoesNotCreateTransferTask() {
 }
 
 func (s *engineSuite) TestEagerWorkflowStart_FromCron_SkipsEager() {
+	s.expectNoCurrentRunForStartPreCondition()
 	var recordedTasks []tasks.Task
 
 	s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, request *persistence.CreateWorkflowExecutionRequest) (*persistence.CreateWorkflowExecutionResponse, error) {
@@ -5866,6 +5868,7 @@ func (s *engineSuite) TestEagerWorkflowStart_FromCron_SkipsEager() {
 }
 
 func (s *engineSuite) TestEagerWorkflowStart_WithSearchAttributes() {
+	s.expectNoCurrentRunForStartPreCondition()
 	var recordedTasks []tasks.Task
 
 	s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, request *persistence.CreateWorkflowExecutionRequest) (*persistence.CreateWorkflowExecutionResponse, error) {
@@ -7933,4 +7936,10 @@ func (s *engineSuite) TestGetWorkflowExecutionHistoryReverse_RewrittenBranchToke
 		},
 	)
 	s.Require().NoError(err)
+}
+
+// expectNoCurrentRunForStartPreCondition makes the start precondition check fall through to the locked path.
+func (s *engineSuite) expectNoCurrentRunForStartPreCondition() {
+	s.mockExecutionMgr.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).
+		Return(nil, serviceerror.NewNotFound("")).AnyTimes()
 }

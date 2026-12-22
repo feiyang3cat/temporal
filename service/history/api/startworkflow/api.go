@@ -317,6 +317,10 @@ func (s *Starter) Invoke(
 		return nil, StartErr, err
 	}
 
+	if result, err := s.preConditionCheck(ctx); err != nil || result != nil {
+		return result.GetResp(), result.GetOutcome(), err
+	}
+
 	creationParams, err := s.prepareNewWorkflow(ctx, request.GetWorkflowId())
 	if err != nil {
 		return nil, StartErr, err
@@ -360,6 +364,146 @@ func (s *Starter) Invoke(
 		extractHistoryEvents(creationParams.workflowEventBatches),
 	)
 	return resp, StartNew, err
+}
+
+type startPreConditionResult struct {
+	resp    *historyservice.StartWorkflowExecutionResponse
+	outcome StartOutcome
+	err     error
+}
+
+func (r *startPreConditionResult) GetResp() *historyservice.StartWorkflowExecutionResponse {
+	if r == nil {
+		return nil
+	}
+	return r.resp
+}
+
+func (r *startPreConditionResult) GetOutcome() StartOutcome {
+	if r == nil {
+		return StartErr
+	}
+	return r.outcome
+}
+
+// preConditionCheck resolves the conflict and reuse policies against the current run before this request
+// writes anything or takes the current-execution lock. The current record is read without that lock: a
+// running run is always current, and a closed run was current and closed at some point during this request.
+func (s *Starter) preConditionCheck(ctx context.Context) (*startPreConditionResult, error) {
+	// A derived run ID dedups a retry to the run it created even when that run is no longer current.
+	if s.derivedRunID || s.request.GetOrphanedChildReplacementInfo() != nil {
+		return nil, nil
+	}
+	current, err := s.shardContext.GetCurrentExecution(ctx, &persistence.GetCurrentExecutionRequest{
+		ShardID:     s.shardContext.GetShardID(),
+		NamespaceID: s.namespace.ID().String(),
+		WorkflowID:  s.request.StartRequest.GetWorkflowId(),
+		ArchetypeID: chasm.WorkflowArchetypeID,
+	})
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	workflowKey := definition.NewWorkflowKey(s.namespace.ID().String(), s.request.StartRequest.GetWorkflowId(), current.RunID)
+	result, err := s.workflowConsistencyChecker.WorkflowPreConditionCheck(
+		ctx,
+		nil,
+		workflowKey,
+		chasm.WorkflowArchetypeID,
+		func(mutableState historyi.MutableState) any {
+			result := s.resolvePreCondition(ctx, workflowKey, mutableState)
+			if result == nil {
+				return nil
+			}
+			return result
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if result, ok := result.(*startPreConditionResult); ok {
+		return result, result.err
+	}
+	return nil, nil
+}
+
+// resolvePreCondition returns nil for every case that needs a write or the dedup response, so the normal
+// path handles it.
+func (s *Starter) resolvePreCondition(
+	ctx context.Context,
+	workflowKey definition.WorkflowKey,
+	mutableState historyi.MutableState,
+) *startPreConditionResult {
+	request := s.request.StartRequest
+	executionState := mutableState.GetExecutionState()
+	if _, ok := executionState.GetRequestIds()[request.GetRequestId()]; ok {
+		return nil
+	}
+	firstExecutionRunID, err := mutableState.GetFirstRunID(ctx)
+	if err != nil {
+		return nil
+	}
+
+	switch executionState.GetState() {
+	case enumsspb.WORKFLOW_EXECUTION_STATE_CREATED, enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING:
+		switch request.GetWorkflowIdConflictPolicy() {
+		case enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL:
+			_, err := api.ResolveWorkflowIDConflictPolicy(
+				s.shardContext,
+				workflowKey,
+				s.namespace,
+				"",
+				executionState.GetRequestIds(),
+				firstExecutionRunID,
+				request.GetWorkflowIdConflictPolicy(),
+				time.Time{},
+				s.request.ParentExecutionInfo,
+				s.request.ChildWorkflowOnly,
+			)
+			return &startPreConditionResult{outcome: StartErr, err: err}
+		case enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING:
+			if request.GetOnConflictOptions() != nil {
+				return nil
+			}
+			return &startPreConditionResult{
+				resp: &historyservice.StartWorkflowExecutionResponse{
+					RunId:               workflowKey.RunID,
+					FirstExecutionRunId: firstExecutionRunID,
+					Started:             false,
+					Status:              enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+					Link:                s.generateStartedEventRefLink(workflowKey.RunID),
+				},
+				outcome: StartReused,
+			}
+		default:
+			return nil
+		}
+	case enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED:
+		currentWorkflowStartTime := time.Time{}
+		if s.shardContext.GetConfig().EnableWorkflowIdReuseStartTimeValidation(s.namespace.Name().String()) &&
+			executionState.GetStartTime() != nil {
+			currentWorkflowStartTime = executionState.GetStartTime().AsTime()
+		}
+		err := api.ResolveWorkflowIDReusePolicy(
+			s.shardContext,
+			workflowKey,
+			s.namespace,
+			executionState.GetStatus(),
+			executionState.GetRequestIds(),
+			firstExecutionRunID,
+			request.GetWorkflowIdReusePolicy(),
+			currentWorkflowStartTime,
+		)
+		if err == nil {
+			return nil
+		}
+		return &startPreConditionResult{outcome: StartErr, err: err}
+	default:
+		return nil
+	}
 }
 
 func (s *Starter) lockCurrentWorkflowExecution(

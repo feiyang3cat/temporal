@@ -17,16 +17,22 @@ import (
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/chasm"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
+	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/effect"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/configs"
@@ -330,4 +336,195 @@ func TestGrantEagerWorkflowDispatchVersion(t *testing.T) {
 			require.True(t, starter.grantEagerWorkflowDispatch(context.Background()))
 		})
 	}
+}
+
+func TestResolvePreCondition(t *testing.T) {
+	t.Parallel()
+
+	const (
+		workflowID = "workflow-id"
+		runID      = "run-id"
+		firstRunID = "first-run-id"
+	)
+	workflowKey := definition.NewWorkflowKey(tests.NamespaceID.String(), workflowID, runID)
+	testCases := []struct {
+		name               string
+		state              enumsspb.WorkflowExecutionState
+		status             enumspb.WorkflowExecutionStatus
+		attachedRequestID  bool
+		conflictPolicy     enumspb.WorkflowIdConflictPolicy
+		reusePolicy        enumspb.WorkflowIdReusePolicy
+		onConflictOptions  *workflowpb.OnConflictOptions
+		wantFallThrough    bool
+		wantAlreadyStarted bool
+		wantReused         bool
+	}{
+		{name: "request ID already attached", attachedRequestID: true, conflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL, wantFallThrough: true},
+		{name: "running with conflict policy fail", conflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL, wantAlreadyStarted: true},
+		{name: "running with conflict policy use existing", conflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, wantReused: true},
+		{
+			name:              "running with conflict policy use existing and on conflict options",
+			conflictPolicy:    enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+			onConflictOptions: &workflowpb.OnConflictOptions{AttachRequestId: true},
+			wantFallThrough:   true,
+		},
+		{name: "running with conflict policy terminate existing", conflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING, wantFallThrough: true},
+		{
+			name:               "completed with reuse policy reject duplicate",
+			state:              enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+			status:             enumspb.WORKFLOW_EXECUTION_STATUS_FAILED,
+			reusePolicy:        enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+			wantAlreadyStarted: true,
+		},
+		{
+			name:               "completed successfully with reuse policy allow duplicate failed only",
+			state:              enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+			status:             enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+			reusePolicy:        enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
+			wantAlreadyStarted: true,
+		},
+		{
+			name:            "failed with reuse policy allow duplicate failed only",
+			state:           enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+			status:          enumspb.WORKFLOW_EXECUTION_STATUS_FAILED,
+			reusePolicy:     enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
+			wantFallThrough: true,
+		},
+		{
+			name:            "completed with reuse policy allow duplicate",
+			state:           enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+			status:          enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+			reusePolicy:     enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+			wantFallThrough: true,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			shardContext := historyi.NewMockShardContext(ctrl)
+			shardContext.EXPECT().GetConfig().Return(tests.NewDynamicConfig()).AnyTimes()
+			shardContext.EXPECT().GetTimeSource().Return(clock.NewRealTimeSource()).AnyTimes()
+
+			state, status := test.state, test.status
+			if state == enumsspb.WORKFLOW_EXECUTION_STATE_UNSPECIFIED {
+				state, status = enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+			}
+			requestIDs := map[string]*persistencespb.RequestIDInfo{
+				"start-request-id": {EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED},
+			}
+			if test.attachedRequestID {
+				requestIDs["request-id"] = &persistencespb.RequestIDInfo{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED}
+			}
+			mutableState := historyi.NewMockMutableState(ctrl)
+			mutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
+				RunId:      runID,
+				State:      state,
+				Status:     status,
+				RequestIds: requestIDs,
+			}).AnyTimes()
+			mutableState.EXPECT().GetFirstRunID(gomock.Any()).Return(firstRunID, nil).AnyTimes()
+
+			starter := &Starter{
+				shardContext: shardContext,
+				namespace:    tests.LocalNamespaceEntry,
+				request: &historyservice.StartWorkflowExecutionRequest{
+					NamespaceId: tests.NamespaceID.String(),
+					StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+						Namespace:                tests.Namespace.String(),
+						RequestId:                "request-id",
+						WorkflowId:               workflowID,
+						WorkflowIdConflictPolicy: test.conflictPolicy,
+						WorkflowIdReusePolicy:    test.reusePolicy,
+						OnConflictOptions:        test.onConflictOptions,
+					},
+				},
+			}
+
+			result := starter.resolvePreCondition(t.Context(), workflowKey, mutableState)
+			switch {
+			case test.wantFallThrough:
+				require.Nil(t, result)
+			case test.wantAlreadyStarted:
+				require.NotNil(t, result)
+				require.Equal(t, StartErr, result.outcome)
+				var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+				require.ErrorAs(t, result.err, &alreadyStarted)
+				require.Equal(t, runID, alreadyStarted.RunId)
+				require.Equal(t, "start-request-id", alreadyStarted.StartRequestId)
+			case test.wantReused:
+				require.NotNil(t, result)
+				require.NoError(t, result.err)
+				require.Equal(t, StartReused, result.outcome)
+				require.Equal(t, runID, result.resp.GetRunId())
+				require.Equal(t, firstRunID, result.resp.GetFirstExecutionRunId())
+				require.False(t, result.resp.GetStarted())
+				require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, result.resp.GetStatus())
+			default:
+				require.FailNow(t, "test case has no expectation")
+			}
+		})
+	}
+}
+
+func TestPreConditionCheck(t *testing.T) {
+	t.Parallel()
+
+	newStarter := func(ctrl *gomock.Controller, derivedRunID bool) (*Starter, *historyi.MockShardContext, *api.MockWorkflowConsistencyChecker) {
+		shardContext := historyi.NewMockShardContext(ctrl)
+		shardContext.EXPECT().GetShardID().Return(int32(1)).AnyTimes()
+		checker := api.NewMockWorkflowConsistencyChecker(ctrl)
+		return &Starter{
+			shardContext:               shardContext,
+			workflowConsistencyChecker: checker,
+			namespace:                  tests.LocalNamespaceEntry,
+			derivedRunID:               derivedRunID,
+			request: &historyservice.StartWorkflowExecutionRequest{
+				NamespaceId: tests.NamespaceID.String(),
+				StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+					RequestId:  "request-id",
+					WorkflowId: "workflow-id",
+				},
+			},
+		}, shardContext, checker
+	}
+
+	t.Run("derived run ID skips the check", func(t *testing.T) {
+		starter, _, _ := newStarter(gomock.NewController(t), true)
+		result, err := starter.preConditionCheck(t.Context())
+		require.NoError(t, err)
+		require.Nil(t, result)
+	})
+
+	t.Run("no current run", func(t *testing.T) {
+		starter, shardContext, _ := newStarter(gomock.NewController(t), false)
+		shardContext.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound(""))
+		result, err := starter.preConditionCheck(t.Context())
+		require.NoError(t, err)
+		require.Nil(t, result)
+	})
+
+	t.Run("checks the current run", func(t *testing.T) {
+		starter, shardContext, checker := newStarter(gomock.NewController(t), false)
+		shardContext.EXPECT().GetCurrentExecution(gomock.Any(), &persistence.GetCurrentExecutionRequest{
+			ShardID:     1,
+			NamespaceID: tests.NamespaceID.String(),
+			WorkflowID:  "workflow-id",
+			ArchetypeID: chasm.WorkflowArchetypeID,
+		}).Return(&persistence.GetCurrentExecutionResponse{RunID: "run-id"}, nil)
+		rejectErr := serviceerror.NewWorkflowExecutionAlreadyStarted("started", "", "run-id")
+		checker.EXPECT().WorkflowPreConditionCheck(
+			gomock.Any(),
+			nil,
+			definition.NewWorkflowKey(tests.NamespaceID.String(), "workflow-id", "run-id"),
+			chasm.WorkflowArchetypeID,
+			gomock.Any(),
+		).Return(&startPreConditionResult{outcome: StartErr, err: rejectErr}, nil)
+
+		result, err := starter.preConditionCheck(t.Context())
+		require.ErrorIs(t, err, rejectErr)
+		require.Equal(t, StartErr, result.GetOutcome())
+	})
 }

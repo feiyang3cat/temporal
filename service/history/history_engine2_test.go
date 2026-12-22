@@ -1763,6 +1763,7 @@ func (s *engine2Suite) TestRespondWorkflowTaskCompleted_StartChildWorkflow_Excee
 }
 
 func (s *engine2Suite) TestStartWorkflowExecution_BrandNew() {
+	s.expectNoCurrentRunForStartPreCondition()
 	namespaceID := tests.NamespaceID
 	workflowID := "workflowID"
 	workflowType := "workflowType"
@@ -1794,6 +1795,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_BrandNew() {
 }
 
 func (s *engine2Suite) TestStartWorkflowExecution_BrandNew_SearchAttributes() {
+	s.expectNoCurrentRunForStartPreCondition()
 	namespaceID := tests.NamespaceID
 	workflowID := "workflowID"
 	workflowType := "workflowType"
@@ -1954,12 +1956,14 @@ func (s *engine2Suite) setupStartWorkflowExecutionDedup(
 }
 
 func (s *engine2Suite) setupStartWorkflowExecutionForRunning() {
+	s.expectNoCurrentRunForStartPreCondition()
 	now := s.historyEngine.shardContext.GetTimeSource().Now()
 	startTime := timestamppb.New(now.Add(-100 * time.Millisecond))
 	s.setupStartWorkflowExecutionDedup(startTime)
 }
 
 func (s *engine2Suite) setupStartWorkflowExecutionForTerminate() {
+	s.expectNoCurrentRunForStartPreCondition()
 	now := s.historyEngine.shardContext.GetTimeSource().Now()
 	startTime := timestamppb.New(now.Add(-2 * time.Second))
 	ms := s.setupStartWorkflowExecutionDedup(startTime)
@@ -2263,6 +2267,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup_Running_SameAttachedRequ
 // startWithNewerExistingVersion starts a workflow that conflicts with a run written at a version
 // newer than this host's namespace cache. owner is the cluster that version belongs to.
 func (s *engine2Suite) startWithNewerExistingVersion(owner string) error {
+	s.expectNoCurrentRunForStartPreCondition()
 	now := s.historyEngine.shardContext.GetTimeSource().Now()
 	conflictErr := makeCurrentWorkflowConditionFailedError(s.tv, timestamppb.New(now))
 	conflictErr.LastWriteVersion = tests.Version + 1
@@ -2437,6 +2442,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_UseExistingNexusContextMetric(
 		},
 	} {
 		s.Run(tc.name, func() {
+			s.expectNoCurrentRunForStartPreCondition()
 			s.Require().NoError(callbacks.RegisterStateMachine(s.mockShard.StateMachineRegistry()))
 			metricsHandler := metricstest.NewCaptureHandler()
 			capture := metricsHandler.StartCapture()
@@ -2511,6 +2517,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_StartWithNexusContextMetric() 
 		},
 	} {
 		s.Run(tc.name, func() {
+			s.expectNoCurrentRunForStartPreCondition()
 			metricsHandler := metricstest.NewCaptureHandler()
 			capture := metricsHandler.StartCapture()
 			defer metricsHandler.StopCapture(capture)
@@ -2554,6 +2561,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Terminate_Existing() {
 func (s *engine2Suite) TestStartWorkflowExecution_CheckRunAlreadyExists_BrandNew() {
 	for _, enabled := range []bool{false, true} {
 		s.Run(fmt.Sprintf("enabled=%v", enabled), func() {
+			s.expectNoCurrentRunForStartPreCondition()
 			s.config.EnableCrossRunRequestIDDedup = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(enabled)
 			startRequest := makeMockStartRequest(s.tv, enumspb.WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED, enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL)
 
@@ -2578,6 +2586,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_CheckRunAlreadyExists_BrandNew
 func (s *engine2Suite) TestStartWorkflowExecution_CheckRunAlreadyExists_TerminateExisting() {
 	for _, enabled := range []bool{false, true} {
 		s.Run(fmt.Sprintf("enabled=%v", enabled), func() {
+			s.expectNoCurrentRunForStartPreCondition()
 			s.config.EnableCrossRunRequestIDDedup = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(enabled)
 			now := s.historyEngine.shardContext.GetTimeSource().Now()
 			ms := s.setupStartWorkflowExecutionDedup(timestamppb.New(now.Add(-2 * time.Second)))
@@ -2708,6 +2717,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 	ms.GetExecutionState().StartTime = timestamppb.New(now.Add(-2 * time.Second))
 
 	s.Run("when workflow completed", func() {
+		s.expectNoCurrentRunForStartPreCondition()
 		makeCurrentWorkflowConditionFailedError := func(
 			requestID string,
 		) error {
@@ -2735,6 +2745,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 		})
 
 		s.Run("ignore error when request ID is the same", func() {
+			s.expectNoCurrentRunForStartPreCondition()
 			s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), brandNewExecutionRequest).
 				Return(nil, makeCurrentWorkflowConditionFailedError(requestID)) // *same* request ID!
 
@@ -2749,6 +2760,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 		s.Run("with success", func() {
 
 			s.Run("and id reuse policy is ALLOW_DUPLICATE", func() {
+				s.expectNoCurrentRunForStartPreCondition()
 				var currentExecutionLastRunningClock int64
 				s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), brandNewExecutionRequest).
 					DoAndReturn(
@@ -2789,6 +2801,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 			})
 
 			s.Run("and id reuse policy is TERMINATE_IF_RUNNING", func() {
+				s.expectNoCurrentRunForStartPreCondition()
 				var currentExecutionLastRunningClock int64
 				s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), brandNewExecutionRequest).
 					DoAndReturn(
@@ -2829,6 +2842,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 			})
 
 			s.Run("and id reuse policy ALLOW_DUPLICATE_FAILED_ONLY", func() {
+				s.expectNoCurrentRunForStartPreCondition()
 				s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), brandNewExecutionRequest).
 					Return(nil, makeCurrentWorkflowConditionFailedError(prevRequestID))
 
@@ -2842,6 +2856,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 			})
 
 			s.Run("and id reuse policy REJECT_DUPLICATE", func() {
+				s.expectNoCurrentRunForStartPreCondition()
 				s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), brandNewExecutionRequest).
 					Return(nil, makeCurrentWorkflowConditionFailedError(prevRequestID))
 
@@ -2856,6 +2871,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 		})
 
 		s.Run("with failure", func() {
+			s.expectNoCurrentRunForStartPreCondition()
 			failureStatuses := []enumspb.WorkflowExecutionStatus{
 				enumspb.WORKFLOW_EXECUTION_STATUS_FAILED,
 				enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED,
@@ -2885,7 +2901,9 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 				}
 
 				s.Run(fmt.Sprintf("status %v", status), func() {
+					s.expectNoCurrentRunForStartPreCondition()
 					s.Run("and id reuse policy ALLOW_DUPLICATE", func() {
+						s.expectNoCurrentRunForStartPreCondition()
 						s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), brandNewExecutionRequest).
 							Return(nil, makeCurrentWorkflowConditionFailedError(prevRequestID))
 
@@ -2899,6 +2917,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 					})
 
 					s.Run("and id reuse policy ALLOW_DUPLICATE_FAILED_ONLY", func() {
+						s.expectNoCurrentRunForStartPreCondition()
 						var currentExecutionLastRunningClock int64
 						s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), brandNewExecutionRequest).
 							DoAndReturn(
@@ -2938,6 +2957,7 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup() {
 					})
 
 					s.Run("and id reuse policy REJECT_DUPLICATE", func() {
+						s.expectNoCurrentRunForStartPreCondition()
 						s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), brandNewExecutionRequest).
 							Return(nil, makeCurrentWorkflowConditionFailedError(prevRequestID))
 
@@ -5531,4 +5551,10 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 			s.Nil(persisted.GetStickyScheduleToStartTimeout())
 		})
 	}
+}
+
+// expectNoCurrentRunForStartPreCondition makes the start precondition check fall through to the locked path.
+func (s *engine2Suite) expectNoCurrentRunForStartPreCondition() {
+	s.mockExecutionMgr.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).
+		Return(nil, serviceerror.NewNotFound("")).AnyTimes()
 }

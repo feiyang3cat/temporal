@@ -86,6 +86,7 @@ func (s *engine2Suite) TestRecordWorkflowTaskStarted_StoresWorkerControlQueue() 
 }
 
 func (s *engineSuite) TestEagerWorkflowStart_StoresWorkerControlQueue() {
+	s.expectNoCurrentRunForStartPreCondition()
 	var persisted *persistencespb.WorkflowExecutionInfo
 	s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, request *persistence.CreateWorkflowExecutionRequest) (*persistence.CreateWorkflowExecutionResponse, error) {

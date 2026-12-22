@@ -225,6 +225,7 @@ func (s *engine2Suite) TestWorkflowTaskTokenRebuild_RespondWorkflowTaskCompleted
 }
 
 func (s *engineSuite) TestWorkflowTaskTokenRebuild_EagerWorkflowStart() {
+	s.expectNoCurrentRunForStartPreCondition()
 	var persisted *persistencespb.WorkflowExecutionInfo
 	s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, request *persistence.CreateWorkflowExecutionRequest) (*persistence.CreateWorkflowExecutionResponse, error) {
