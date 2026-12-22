@@ -238,6 +238,32 @@ func (mr *MockWorkflowContextMockRecorder) PersistWorkflowEvents(ctx, shardConte
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PersistWorkflowEvents", reflect.TypeOf((*MockWorkflowContext)(nil).PersistWorkflowEvents), varargs...)
 }
 
+// RLock mocks base method.
+func (m *MockWorkflowContext) RLock(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RLock", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RLock indicates an expected call of RLock.
+func (mr *MockWorkflowContextMockRecorder) RLock(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RLock", reflect.TypeOf((*MockWorkflowContext)(nil).RLock), ctx)
+}
+
+// RUnlock mocks base method.
+func (m *MockWorkflowContext) RUnlock() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RUnlock")
+}
+
+// RUnlock indicates an expected call of RUnlock.
+func (mr *MockWorkflowContextMockRecorder) RUnlock() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RUnlock", reflect.TypeOf((*MockWorkflowContext)(nil).RUnlock))
+}
+
 // ReapplyEvents mocks base method.
 func (m *MockWorkflowContext) ReapplyEvents(ctx context.Context, shardContext ShardContext, eventBatches []*persistence0.WorkflowEvents) error {
 	m.ctrl.T.Helper()

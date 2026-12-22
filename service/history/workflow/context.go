@@ -107,6 +107,9 @@ type (
 
 var _ historyi.WorkflowContext = (*ContextImpl)(nil)
 
+// A writer takes all permits. Each reader takes one permit.
+const workflowLockPermits = math.MaxInt
+
 // maxWorkflowTaskCompletionPages is the maximum number of pages that can be buffered.
 // This is a safety limit to prevent corrupted requests.
 const maxWorkflowTaskCompletionPages int32 = 1024
@@ -144,7 +147,7 @@ func NewContext(
 		throttledLogger:   log.NewLazyLogger(throttledLogger, tags),
 		metricsHandler:    metricsHandler.WithTags(metrics.OperationTag(metrics.WorkflowContextScope)),
 		config:            config,
-		lock:              locks.NewPrioritySemaphore(1),
+		lock:              locks.NewPrioritySemaphore(workflowLockPermits),
 		paginationLimiter: paginationLimiter,
 		testHooks:         testHooks,
 	}
@@ -157,18 +160,24 @@ func NewContext(
 	return contextImpl
 }
 
-func (c *ContextImpl) Lock(
-	ctx context.Context,
-	lockPriority locks.Priority,
-) error {
-	return c.lock.Acquire(ctx, lockPriority, 1)
+// Lock acquires exclusive access. Readers and writers use the same FIFO queue.
+func (c *ContextImpl) Lock(ctx context.Context, _ locks.Priority) error {
+	return c.lock.Acquire(ctx, locks.PriorityHigh, workflowLockPermits)
 }
 
-func (c *ContextImpl) TryLock(lockPriority locks.Priority) bool {
-	return c.lock.TryAcquire(lockPriority, 1)
+func (c *ContextImpl) TryLock(_ locks.Priority) bool {
+	return c.lock.TryAcquire(locks.PriorityHigh, workflowLockPermits)
 }
 
 func (c *ContextImpl) Unlock() {
+	c.lock.Release(workflowLockPermits)
+}
+
+func (c *ContextImpl) RLock(ctx context.Context) error {
+	return c.lock.Acquire(ctx, locks.PriorityHigh, 1)
+}
+
+func (c *ContextImpl) RUnlock() {
 	c.lock.Release(1)
 }
 

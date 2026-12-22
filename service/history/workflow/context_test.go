@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +23,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/limiter"
+	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
@@ -49,6 +51,108 @@ type (
 
 func TestContextSuite(t *testing.T) {
 	suite.Run(t, new(contextSuite))
+}
+
+func TestContextReadWriteLockFIFO(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		const readerCount = 10
+		const writerCount = 11
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		workflowContext := NewContext(nil, tests.WorkflowKey, chasm.WorkflowArchetypeID,
+			log.NewNoopLogger(), log.NewNoopLogger(), metrics.NoopMetricsHandler, nil, testhooks.TestHooks{})
+
+		firstReaders := make(chan error, readerCount)
+		for range readerCount {
+			go func() { firstReaders <- workflowContext.RLock(ctx) }()
+		}
+		synctest.Wait()
+		require.Len(t, firstReaders, readerCount)
+		for range readerCount {
+			require.NoError(t, <-firstReaders)
+		}
+		require.False(t, workflowContext.TryLock(locks.PriorityHigh))
+
+		type writeResult struct {
+			index int
+			err   error
+		}
+		writers := make(chan writeResult, writerCount)
+		for i := range writerCount {
+			priority := locks.PriorityHigh
+			if i == 0 {
+				priority = locks.PriorityLow
+			}
+			go func() { writers <- writeResult{index: i, err: workflowContext.Lock(ctx, priority)} }()
+			synctest.Wait()
+			require.Empty(t, writers)
+		}
+
+		laterReaders := make(chan error, readerCount)
+		for range readerCount {
+			go func() { laterReaders <- workflowContext.RLock(ctx) }()
+		}
+		synctest.Wait()
+		require.Empty(t, laterReaders)
+
+		for range readerCount - 1 {
+			workflowContext.RUnlock()
+		}
+		synctest.Wait()
+		require.Empty(t, writers)
+		require.Empty(t, laterReaders)
+		workflowContext.RUnlock()
+
+		for i := range writerCount {
+			synctest.Wait()
+			require.Len(t, writers, 1)
+			require.Equal(t, writeResult{index: i}, <-writers)
+			require.Empty(t, laterReaders)
+			workflowContext.Unlock()
+		}
+
+		synctest.Wait()
+		require.Len(t, laterReaders, readerCount)
+		for range readerCount {
+			require.NoError(t, <-laterReaders)
+			workflowContext.RUnlock()
+		}
+	})
+}
+
+func TestContextReadWriteLockWriterTimeout(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		workflowContext := NewContext(nil, tests.WorkflowKey, chasm.WorkflowArchetypeID,
+			log.NewNoopLogger(), log.NewNoopLogger(), metrics.NoopMetricsHandler, nil, testhooks.TestHooks{})
+		require.NoError(t, workflowContext.RLock(ctx))
+
+		writerCtx, cancelWriter := context.WithTimeout(ctx, time.Second)
+		defer cancelWriter()
+		writer := make(chan error, 1)
+		go func() { writer <- workflowContext.Lock(writerCtx, locks.PriorityLow) }()
+		synctest.Wait()
+		require.Empty(t, writer)
+
+		reader := make(chan error, 1)
+		go func() { reader <- workflowContext.RLock(ctx) }()
+		synctest.Wait()
+		require.Empty(t, reader)
+
+		require.ErrorIs(t, <-writer, context.DeadlineExceeded)
+		synctest.Wait()
+		require.Len(t, reader, 1)
+		require.NoError(t, <-reader)
+		workflowContext.RUnlock()
+		workflowContext.RUnlock()
+		require.True(t, workflowContext.TryLock(locks.PriorityHigh))
+		workflowContext.Unlock()
+	})
 }
 
 func (s *contextSuite) SetupTest() {

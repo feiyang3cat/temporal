@@ -30,9 +30,15 @@ type (
 		LoadExecutionStats(ctx context.Context, shardContext ShardContext) (*persistencespb.ExecutionStats, error)
 		Clear()
 
+		// These methods acquire and release the exclusive write lock.
 		Lock(ctx context.Context, lockPriority locks.Priority) error
 		TryLock(lockPriority locks.Priority) bool
 		Unlock()
+
+		// RLock acquires shared access for operations that do not mutate the context.
+		// LoadMutableState can start a transaction and requires exclusive access.
+		RLock(ctx context.Context) error
+		RUnlock()
 
 		IsDirty() bool
 
