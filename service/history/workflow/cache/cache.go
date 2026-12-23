@@ -58,6 +58,16 @@ type (
 			lockPriority locks.Priority,
 		) (historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, error)
 
+		// TryGetOrCreateChasmExecution is GetOrCreateChasmExecution without waiting: acquired is false
+		// when the lock is held or has waiters. It requires a run ID.
+		TryGetOrCreateChasmExecution(
+			shardContext historyi.ShardContext,
+			namespaceID namespace.ID,
+			execution *commonpb.WorkflowExecution,
+			archetypeID chasm.ArchetypeID,
+			lockPriority locks.Priority,
+		) (_ historyi.WorkflowContext, _ historyi.ReleaseWorkflowContextFunc, acquired bool, _ error)
+
 		// GetOrCreateChasmExecutionWithReadLock requires a run ID. Callers must treat the context as
 		// read-only and load its state with LoadMutableStateToCache.
 		GetOrCreateChasmExecutionWithReadLock(
@@ -332,6 +342,40 @@ func (c *cacheImpl) getOrCreateWorkflowExecutionInternal(
 	//  Consider revisiting this if it causes too much GC activity
 	releaseFunc := c.makeReleaseFunc(cacheKey, shardContext, item, forceClearContext, handler, time.Now())
 	return workflowCtx, releaseFunc, nil
+}
+
+func (c *cacheImpl) TryGetOrCreateChasmExecution(
+	shardContext historyi.ShardContext,
+	namespaceID namespace.ID,
+	execution *commonpb.WorkflowExecution,
+	archetypeID chasm.ArchetypeID,
+	lockPriority locks.Priority,
+) (historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, bool, error) {
+	if err := c.validateWorkflowID(execution.GetWorkflowId()); err != nil {
+		return nil, nil, false, err
+	}
+	if uuid.Validate(execution.GetRunId()) != nil {
+		return nil, nil, false, serviceerror.NewInvalidArgument("RunId is not valid UUID.")
+	}
+	handler := shardContext.GetMetricsHandler().WithTags(
+		metrics.OperationTag(metrics.HistoryCacheGetOrCreateScope),
+		metrics.CacheTypeTag(metrics.MutableStateCacheTypeTagValue),
+		metrics.NamespaceIDTag(namespaceID.String()),
+	)
+	// Cache metrics are recorded only with the lock: a caller without it falls back to a call that records them.
+	start := time.Now()
+	cacheKey, item, err := c.getOrCreateCacheItem(shardContext, namespaceID, execution, archetypeID, handler)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if !item.wfContext.TryLock(lockPriority) {
+		c.Release(cacheKey)
+		return nil, nil, false, nil
+	}
+	metrics.CacheRequests.With(handler).Record(1)
+	metrics.CacheLatency.With(handler).Record(time.Since(start))
+	releaseFunc := c.makeReleaseFunc(cacheKey, shardContext, item, false, handler, time.Now())
+	return item.wfContext, releaseFunc, true, nil
 }
 
 func (c *cacheImpl) GetOrCreateChasmExecutionWithReadLock(

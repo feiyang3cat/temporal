@@ -677,6 +677,41 @@ func (s *workflowCacheSuite) TestCacheImpl_lockWorkflowExecution() {
 	}
 }
 
+func (s *workflowCacheSuite) TestCacheImpl_TryGetOrCreateChasmExecution() {
+	s.cache = NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler, testhooks.TestHooks{})
+	namespaceID := namespace.ID("test_namespace_id")
+	ctx := context.Background()
+
+	s.Run("rejects missing run ID", func() {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "wid"}
+		_, _, _, err := s.cache.TryGetOrCreateChasmExecution(s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID, locks.PriorityHigh)
+		var invalidArgErr *serviceerror.InvalidArgument
+		s.ErrorAs(err, &invalidArgErr)
+	})
+
+	s.Run("free lock is acquired", func() {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "wid", RunId: uuid.NewString()}
+		wfContext, release, acquired, err := s.cache.TryGetOrCreateChasmExecution(s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID, locks.PriorityHigh)
+		s.NoError(err)
+		s.True(acquired)
+		s.False(wfContext.TryLock(locks.PriorityHigh))
+		release(nil)
+		s.True(wfContext.TryLock(locks.PriorityHigh))
+		wfContext.Unlock()
+	})
+
+	s.Run("held lock is not waited for", func() {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "wid", RunId: uuid.NewString()}
+		_, readerRelease, err := s.cache.GetOrCreateChasmExecutionWithReadLock(ctx, s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID)
+		s.NoError(err)
+		defer readerRelease(nil)
+
+		_, _, acquired, err := s.cache.TryGetOrCreateChasmExecution(s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID, locks.PriorityHigh)
+		s.NoError(err)
+		s.False(acquired)
+	})
+}
+
 func (s *workflowCacheSuite) TestCacheImpl_GetOrCreateChasmExecutionWithReadLock() {
 	s.cache = NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler, testhooks.TestHooks{})
 	namespaceID := namespace.ID("test_namespace_id")

@@ -75,6 +75,15 @@ type (
 			lockPriority locks.Priority,
 		) (WorkflowLease, error)
 
+		// TryGetWorkflowLease is GetWorkflowLease without waiting for the lock. It returns a nil lease
+		// when the lock is held or has waiters, or when workflowKey has no run ID.
+		TryGetWorkflowLease(
+			ctx context.Context,
+			reqClock *clockspb.VectorClock,
+			workflowKey definition.WorkflowKey,
+			archetypeID chasm.ArchetypeID,
+		) (WorkflowLease, error)
+
 		// GetWorkflowReadLease holds the workflow read lock: the lease must not modify the workflow context or
 		// its mutable state. When consistencyPredicate fails, it reloads the state under the write lock instead.
 		GetWorkflowReadLease(
@@ -216,6 +225,41 @@ func (c *WorkflowConsistencyCheckerImpl) WorkflowPreConditionCheck(
 	release := lease.GetReleaseFn()
 	defer release(nil)
 	return handler(lease.GetMutableState()), nil
+}
+
+func (c *WorkflowConsistencyCheckerImpl) TryGetWorkflowLease(
+	ctx context.Context,
+	reqClock *clockspb.VectorClock,
+	workflowKey definition.WorkflowKey,
+	archetypeID chasm.ArchetypeID,
+) (WorkflowLease, error) {
+	if workflowKey.RunID == "" {
+		return nil, nil
+	}
+	if err := c.clockConsistencyCheck(ctx, reqClock); err != nil {
+		return nil, err
+	}
+
+	wfContext, release, acquired, err := c.workflowCache.TryGetOrCreateChasmExecution(
+		c.shardContext,
+		namespace.ID(workflowKey.NamespaceID),
+		&commonpb.WorkflowExecution{
+			WorkflowId: workflowKey.WorkflowID,
+			RunId:      workflowKey.RunID,
+		},
+		archetypeID,
+		locks.PriorityHigh,
+	)
+	if err != nil || !acquired {
+		return nil, err
+	}
+
+	mutableState, err := wfContext.LoadMutableState(ctx, c.shardContext)
+	if err != nil {
+		release(err)
+		return nil, err
+	}
+	return NewWorkflowLease(wfContext, release, mutableState), nil
 }
 
 func (c *WorkflowConsistencyCheckerImpl) GetWorkflowReadLease(

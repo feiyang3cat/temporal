@@ -164,6 +164,21 @@ func (mr *MockWorkflowConsistencyCheckerMockRecorder) GetWorkflowReadLease(ctx, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetWorkflowReadLease", reflect.TypeOf((*MockWorkflowConsistencyChecker)(nil).GetWorkflowReadLease), ctx, reqClock, consistencyPredicate, workflowKey, archetypeID)
 }
 
+// TryGetWorkflowLease mocks base method.
+func (m *MockWorkflowConsistencyChecker) TryGetWorkflowLease(ctx context.Context, reqClock *clock.VectorClock, workflowKey definition.WorkflowKey, archetypeID chasm.ArchetypeID) (WorkflowLease, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "TryGetWorkflowLease", ctx, reqClock, workflowKey, archetypeID)
+	ret0, _ := ret[0].(WorkflowLease)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// TryGetWorkflowLease indicates an expected call of TryGetWorkflowLease.
+func (mr *MockWorkflowConsistencyCheckerMockRecorder) TryGetWorkflowLease(ctx, reqClock, workflowKey, archetypeID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryGetWorkflowLease", reflect.TypeOf((*MockWorkflowConsistencyChecker)(nil).TryGetWorkflowLease), ctx, reqClock, workflowKey, archetypeID)
+}
+
 // WorkflowPreConditionCheck mocks base method.
 func (m *MockWorkflowConsistencyChecker) WorkflowPreConditionCheck(ctx context.Context, reqClock *clock.VectorClock, workflowKey definition.WorkflowKey, archetypeID chasm.ArchetypeID, handler WorkflowPreConditionHandler) (any, error) {
 	m.ctrl.T.Helper()

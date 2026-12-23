@@ -107,3 +107,20 @@ func (mr *MockCacheMockRecorder) GetOrCreateWorkflowExecution(ctx, shardContext,
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetOrCreateWorkflowExecution", reflect.TypeOf((*MockCache)(nil).GetOrCreateWorkflowExecution), ctx, shardContext, namespaceID, execution, lockPriority)
 }
+
+// TryGetOrCreateChasmExecution mocks base method.
+func (m *MockCache) TryGetOrCreateChasmExecution(shardContext interfaces.ShardContext, namespaceID namespace.ID, execution *common.WorkflowExecution, archetypeID chasm.ArchetypeID, lockPriority locks.Priority) (interfaces.WorkflowContext, interfaces.ReleaseWorkflowContextFunc, bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "TryGetOrCreateChasmExecution", shardContext, namespaceID, execution, archetypeID, lockPriority)
+	ret0, _ := ret[0].(interfaces.WorkflowContext)
+	ret1, _ := ret[1].(interfaces.ReleaseWorkflowContextFunc)
+	ret2, _ := ret[2].(bool)
+	ret3, _ := ret[3].(error)
+	return ret0, ret1, ret2, ret3
+}
+
+// TryGetOrCreateChasmExecution indicates an expected call of TryGetOrCreateChasmExecution.
+func (mr *MockCacheMockRecorder) TryGetOrCreateChasmExecution(shardContext, namespaceID, execution, archetypeID, lockPriority any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryGetOrCreateChasmExecution", reflect.TypeOf((*MockCache)(nil).TryGetOrCreateChasmExecution), shardContext, namespaceID, execution, archetypeID, lockPriority)
+}

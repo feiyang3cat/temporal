@@ -89,6 +89,8 @@ func (s *signalWorkflowSuite) SetupTest() {
 	s.workflowCache = wcache.NewMockCache(s.controller)
 	s.workflowCache.EXPECT().GetOrCreateChasmExecution(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), chasm.WorkflowArchetypeID, locks.PriorityHigh).
 		Return(s.currentContext, wcache.NoopReleaseFn, nil).AnyTimes()
+	s.workflowCache.EXPECT().TryGetOrCreateChasmExecution(gomock.Any(), gomock.Any(), gomock.Any(), chasm.WorkflowArchetypeID, locks.PriorityHigh).
+		Return(nil, nil, false, nil).AnyTimes()
 	s.workflowCache.EXPECT().GetOrCreateChasmExecutionWithReadLock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), chasm.WorkflowArchetypeID).
 		Return(s.currentContext, wcache.NoopReleaseFn, nil).AnyTimes()
 

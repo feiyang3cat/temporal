@@ -35,8 +35,8 @@ func GetAndUpdateWorkflowWithNew(
 	return UpdateWorkflowWithNew(shard, ctx, workflowLease, action, newWorkflowFn)
 }
 
-// GetAndUpdateWorkflowWithPreCondition runs preCondition through WorkflowPreConditionCheck first.
-// A non-nil result is returned without taking the write lock or running action.
+// GetAndUpdateWorkflowWithPreCondition runs action directly when the write lock is free. Otherwise it runs
+// preCondition through WorkflowPreConditionCheck first, and returns a non-nil result without running action.
 func GetAndUpdateWorkflowWithPreCondition(
 	ctx context.Context,
 	reqClock *clockspb.VectorClock,
@@ -46,26 +46,30 @@ func GetAndUpdateWorkflowWithPreCondition(
 	newWorkflowFn func() (historyi.WorkflowContext, historyi.MutableState, error),
 	shard historyi.ShardContext,
 	workflowConsistencyChecker WorkflowConsistencyChecker,
-) (any, error) {
-	result, err := workflowConsistencyChecker.WorkflowPreConditionCheck(
-		ctx,
-		reqClock,
-		workflowKey,
-		chasm.WorkflowArchetypeID,
-		preCondition,
-	)
-	if err != nil || result != nil {
-		return result, err
+) (_ any, retError error) {
+	workflowLease, err := workflowConsistencyChecker.TryGetWorkflowLease(ctx, reqClock, workflowKey, chasm.WorkflowArchetypeID)
+	if err != nil {
+		return nil, err
 	}
-	return nil, GetAndUpdateWorkflowWithNew(
-		ctx,
-		reqClock,
-		workflowKey,
-		action,
-		newWorkflowFn,
-		shard,
-		workflowConsistencyChecker,
-	)
+	if workflowLease == nil {
+		result, err := workflowConsistencyChecker.WorkflowPreConditionCheck(
+			ctx,
+			reqClock,
+			workflowKey,
+			chasm.WorkflowArchetypeID,
+			preCondition,
+		)
+		if err != nil || result != nil {
+			return result, err
+		}
+		workflowLease, err = workflowConsistencyChecker.GetWorkflowLease(ctx, reqClock, workflowKey, locks.PriorityHigh)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer func() { workflowLease.GetReleaseFn()(retError) }()
+
+	return nil, UpdateWorkflowWithNew(shard, ctx, workflowLease, action, newWorkflowFn)
 }
 
 func GetAndUpdateWorkflowWithConsistencyCheck(
