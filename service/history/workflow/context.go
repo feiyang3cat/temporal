@@ -1565,6 +1565,19 @@ func (c *ContextImpl) UpdateRegistry(ctx context.Context) update.Registry {
 	return c.updateRegistry
 }
 
+func (c *ContextImpl) LoadedUpdateRegistry(ctx context.Context) (update.Registry, error) {
+	if err := c.cacheLoad.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer c.cacheLoad.Release(1)
+
+	if c.updateRegistry == nil || c.MutableState == nil ||
+		c.updateRegistry.FailoverVersion() != c.MutableState.GetCurrentVersion() {
+		return nil, nil
+	}
+	return c.updateRegistry, nil
+}
+
 // Returns true if execution is forced terminated
 func (c *ContextImpl) enforceHistorySizeCheck(
 	ctx context.Context,

@@ -219,6 +219,21 @@ func (mr *MockWorkflowContextMockRecorder) LoadMutableStateToCache(ctx, shardCon
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadMutableStateToCache", reflect.TypeOf((*MockWorkflowContext)(nil).LoadMutableStateToCache), ctx, shardContext)
 }
 
+// LoadedUpdateRegistry mocks base method.
+func (m *MockWorkflowContext) LoadedUpdateRegistry(ctx context.Context) (update.Registry, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadedUpdateRegistry", ctx)
+	ret0, _ := ret[0].(update.Registry)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadedUpdateRegistry indicates an expected call of LoadedUpdateRegistry.
+func (mr *MockWorkflowContextMockRecorder) LoadedUpdateRegistry(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadedUpdateRegistry", reflect.TypeOf((*MockWorkflowContext)(nil).LoadedUpdateRegistry), ctx)
+}
+
 // Lock mocks base method.
 func (m *MockWorkflowContext) Lock(ctx context.Context, lockPriority locks.Priority) error {
 	m.ctrl.T.Helper()

@@ -139,6 +139,9 @@ type (
 		) error
 		// TODO (alex-update): move this from workflow context.
 		UpdateRegistry(ctx context.Context) update.Registry
+		// LoadedUpdateRegistry is UpdateRegistry for a read lock holder: it returns nil instead of creating
+		// or replacing the registry.
+		LoadedUpdateRegistry(ctx context.Context) (update.Registry, error)
 
 		// AppendTaskCompletionPage buffers an intermediate page's commands, keyed by
 		// page number. The buffer lives on the cached context and is reclaimed by

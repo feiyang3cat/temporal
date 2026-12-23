@@ -182,6 +182,82 @@ func (s *workflowConsistencyCheckerSuite) TestWorkflowPreConditionCheck() {
 	})
 }
 
+func (s *workflowConsistencyCheckerSuite) TestGetWorkflowReadLease() {
+	ctx := context.Background()
+	workflowKey := definition.NewWorkflowKey(s.namespaceID, s.workflowID, s.currentRunID)
+	execution := &commonpb.WorkflowExecution{WorkflowId: s.workflowID, RunId: s.currentRunID}
+
+	expectReadLock := func(wfContext historyi.WorkflowContext, released *bool) {
+		s.workflowCache.EXPECT().GetOrCreateChasmExecutionWithReadLock(
+			ctx, s.shardContext, namespace.ID(s.namespaceID), protomock.Eq(execution), chasm.WorkflowArchetypeID,
+		).Return(wfContext, func(error) { *released = true }, nil)
+	}
+
+	s.Run("predicate passes", func() {
+		wfContext := historyi.NewMockWorkflowContext(s.controller)
+		mutableState := historyi.NewMockMutableState(s.controller)
+		released := false
+		expectReadLock(wfContext, &released)
+		wfContext.EXPECT().LoadMutableStateToCache(ctx, s.shardContext).Return(mutableState, nil)
+
+		lease, err := s.checker.GetWorkflowReadLease(
+			ctx, nil, func(historyi.MutableState) bool { return true }, workflowKey, chasm.WorkflowArchetypeID,
+		)
+		s.NoError(err)
+		s.Same(mutableState, lease.GetMutableState())
+		s.False(released)
+	})
+
+	s.Run("predicate fails reloads under the write lock", func() {
+		wfContext := historyi.NewMockWorkflowContext(s.controller)
+		staleState := historyi.NewMockMutableState(s.controller)
+		reloadedState := historyi.NewMockMutableState(s.controller)
+		readReleased := false
+		expectReadLock(wfContext, &readReleased)
+		wfContext.EXPECT().LoadMutableStateToCache(ctx, s.shardContext).Return(staleState, nil)
+		s.workflowCache.EXPECT().GetOrCreateChasmExecution(
+			ctx, s.shardContext, namespace.ID(s.namespaceID), protomock.Eq(execution), chasm.WorkflowArchetypeID, locks.PriorityHigh,
+		).Return(wfContext, func(error) {}, nil)
+		gomock.InOrder(
+			wfContext.EXPECT().LoadMutableState(ctx, s.shardContext).Return(staleState, nil),
+			wfContext.EXPECT().Clear(),
+			wfContext.EXPECT().LoadMutableState(ctx, s.shardContext).Return(reloadedState, nil),
+		)
+
+		lease, err := s.checker.GetWorkflowReadLease(
+			ctx,
+			nil,
+			func(ms historyi.MutableState) bool { return ms == reloadedState },
+			workflowKey,
+			chasm.WorkflowArchetypeID,
+		)
+		s.NoError(err)
+		s.Same(reloadedState, lease.GetMutableState())
+		s.True(readReleased)
+	})
+
+	s.Run("no run ID reads the current run", func() {
+		wfContext := historyi.NewMockWorkflowContext(s.controller)
+		mutableState := historyi.NewMockMutableState(s.controller)
+		released := false
+		s.workflowCache.EXPECT().GetOrCreateCurrentExecution(
+			ctx, s.shardContext, namespace.ID(s.namespaceID), s.workflowID, chasm.WorkflowArchetypeID, locks.PriorityHigh,
+		).Return(func(error) {}, nil)
+		s.shardContext.EXPECT().GetCurrentExecution(ctx, gomock.Any()).
+			Return(&persistence.GetCurrentExecutionResponse{RunID: s.currentRunID}, nil)
+		expectReadLock(wfContext, &released)
+		wfContext.EXPECT().LoadMutableStateToCache(ctx, s.shardContext).Return(mutableState, nil)
+		mutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+
+		lease, err := s.checker.GetWorkflowReadLease(
+			ctx, nil, nil, definition.NewWorkflowKey(s.namespaceID, s.workflowID, ""), chasm.WorkflowArchetypeID,
+		)
+		s.NoError(err)
+		s.Same(mutableState, lease.GetMutableState())
+		s.False(released)
+	})
+}
+
 func (s *workflowConsistencyCheckerSuite) TestGetCurrentRunID_Success() {
 	ctx := context.Background()
 
