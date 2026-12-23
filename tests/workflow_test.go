@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,8 @@ import (
 	"go.temporal.io/server/common/failure"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
@@ -558,6 +561,61 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting() {
 		},
 		we1.Link.GetWorkflowEvent(),
 	)
+}
+
+func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_Concurrent() {
+	const (
+		concurrentStarts = 200
+		startTimeout     = 2 * time.Second
+	)
+	env := testcore.NewEnv(s.T())
+	tv := testvars.New(s.T())
+	newRequest := func() *workflowservice.StartWorkflowExecutionRequest {
+		return &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:                uuid.NewString(),
+			Namespace:                env.Namespace().String(),
+			WorkflowId:               tv.WorkflowID(),
+			WorkflowType:             tv.WorkflowType(),
+			TaskQueue:                tv.TaskQueue(),
+			WorkflowRunTimeout:       durationpb.New(100 * time.Second),
+			Identity:                 tv.WorkerIdentity(),
+			WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+		}
+	}
+
+	first, err := env.FrontendClient().StartWorkflowExecution(s.Context(), newRequest())
+	s.NoError(err)
+	requireStartedAndRunning(s.T(), first)
+	capture := env.StartNamespaceMetricCapture()
+
+	type startResult struct {
+		resp *workflowservice.StartWorkflowExecutionResponse
+		err  error
+	}
+	results := make(chan startResult, concurrentStarts)
+	var wg sync.WaitGroup
+	for range concurrentStarts {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(s.Context(), startTimeout)
+			defer cancel()
+			resp, err := env.FrontendClient().StartWorkflowExecution(ctx, newRequest())
+			results <- startResult{resp: resp, err: err}
+		})
+	}
+	s.Join(&wg)
+	close(results)
+
+	for result := range results {
+		s.NoError(result.err)
+		if result.resp != nil {
+			s.Equal(first.RunId, result.resp.RunId)
+			requireNotStartedButRunning(s.T(), result.resp)
+		}
+	}
+	createRequests := capture.CollectMetric(metrics.PersistenceRequests.Name(), func(rec *metricstest.CapturedRecording) bool {
+		return rec.Tags[metrics.OperationTagName] == metrics.PersistenceCreateWorkflowExecutionScope
+	})
+	s.Empty(createRequests, "starts on a running workflow must be resolved before creating a new run")
 }
 
 func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOptions() {

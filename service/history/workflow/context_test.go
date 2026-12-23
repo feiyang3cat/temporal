@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +23,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/limiter"
+	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
@@ -49,6 +51,108 @@ type (
 
 func TestContextSuite(t *testing.T) {
 	suite.Run(t, new(contextSuite))
+}
+
+func TestContextReadWriteLockFIFO(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		const readerCount = 10
+		const writerCount = 11
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		workflowContext := NewContext(nil, tests.WorkflowKey, chasm.WorkflowArchetypeID,
+			log.NewNoopLogger(), log.NewNoopLogger(), metrics.NoopMetricsHandler, nil, testhooks.TestHooks{})
+
+		firstReaders := make(chan error, readerCount)
+		for range readerCount {
+			go func() { firstReaders <- workflowContext.RLock(ctx) }()
+		}
+		synctest.Wait()
+		require.Len(t, firstReaders, readerCount)
+		for range readerCount {
+			require.NoError(t, <-firstReaders)
+		}
+		require.False(t, workflowContext.TryLock(locks.PriorityHigh))
+
+		type writeResult struct {
+			index int
+			err   error
+		}
+		writers := make(chan writeResult, writerCount)
+		for i := range writerCount {
+			priority := locks.PriorityHigh
+			if i == 0 {
+				priority = locks.PriorityLow
+			}
+			go func() { writers <- writeResult{index: i, err: workflowContext.Lock(ctx, priority)} }()
+			synctest.Wait()
+			require.Empty(t, writers)
+		}
+
+		laterReaders := make(chan error, readerCount)
+		for range readerCount {
+			go func() { laterReaders <- workflowContext.RLock(ctx) }()
+		}
+		synctest.Wait()
+		require.Empty(t, laterReaders)
+
+		for range readerCount - 1 {
+			workflowContext.RUnlock()
+		}
+		synctest.Wait()
+		require.Empty(t, writers)
+		require.Empty(t, laterReaders)
+		workflowContext.RUnlock()
+
+		for i := range writerCount {
+			synctest.Wait()
+			require.Len(t, writers, 1)
+			require.Equal(t, writeResult{index: i}, <-writers)
+			require.Empty(t, laterReaders)
+			workflowContext.Unlock()
+		}
+
+		synctest.Wait()
+		require.Len(t, laterReaders, readerCount)
+		for range readerCount {
+			require.NoError(t, <-laterReaders)
+			workflowContext.RUnlock()
+		}
+	})
+}
+
+func TestContextReadWriteLockWriterTimeout(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		workflowContext := NewContext(nil, tests.WorkflowKey, chasm.WorkflowArchetypeID,
+			log.NewNoopLogger(), log.NewNoopLogger(), metrics.NoopMetricsHandler, nil, testhooks.TestHooks{})
+		require.NoError(t, workflowContext.RLock(ctx))
+
+		writerCtx, cancelWriter := context.WithTimeout(ctx, time.Second)
+		defer cancelWriter()
+		writer := make(chan error, 1)
+		go func() { writer <- workflowContext.Lock(writerCtx, locks.PriorityLow) }()
+		synctest.Wait()
+		require.Empty(t, writer)
+
+		reader := make(chan error, 1)
+		go func() { reader <- workflowContext.RLock(ctx) }()
+		synctest.Wait()
+		require.Empty(t, reader)
+
+		require.ErrorIs(t, <-writer, context.DeadlineExceeded)
+		synctest.Wait()
+		require.Len(t, reader, 1)
+		require.NoError(t, <-reader)
+		workflowContext.RUnlock()
+		workflowContext.RUnlock()
+		require.True(t, workflowContext.TryLock(locks.PriorityHigh))
+		workflowContext.Unlock()
+	})
 }
 
 func (s *contextSuite) SetupTest() {
@@ -925,6 +1029,84 @@ func (s *contextSuite) TestLoadMutableState_SpeculativeChasmTransitionSameFailov
 	ms, err := s.workflowContext.LoadMutableState(context.Background(), s.mockShard)
 	s.NoError(err)
 	s.Same(mockMutableState, ms)
+}
+
+func (s *contextSuite) TestLoadMutableStateToCacheSharesColdLoad() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		const persistedVersion = 42
+		readStarted := make(chan struct{})
+		finishRead := make(chan struct{})
+		s.mockShard.Resource.ExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), &persistence.GetWorkflowExecutionRequest{
+			ShardID:     s.mockShard.GetShardID(),
+			NamespaceID: tests.WorkflowKey.NamespaceID,
+			WorkflowID:  tests.WorkflowKey.WorkflowID,
+			RunID:       tests.WorkflowKey.RunID,
+			ArchetypeID: chasm.WorkflowArchetypeID,
+		}).DoAndReturn(func(context.Context, *persistence.GetWorkflowExecutionRequest) (*persistence.GetWorkflowExecutionResponse, error) {
+			close(readStarted)
+			<-finishRead
+			return &persistence.GetWorkflowExecutionResponse{
+				State: &persistencespb.WorkflowMutableState{
+					ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+						NamespaceId: tests.WorkflowKey.NamespaceID,
+						WorkflowId:  tests.WorkflowKey.WorkflowID,
+						VersionHistories: &historyspb.VersionHistories{
+							Histories: []*historyspb.VersionHistory{{
+								Items: []*historyspb.VersionHistoryItem{{EventId: 1, Version: persistedVersion}},
+							}},
+						},
+					},
+					ExecutionState: &persistencespb.WorkflowExecutionState{RunId: tests.WorkflowKey.RunID},
+					NextEventId:    2,
+				},
+			}, nil
+		})
+
+		workflowContext := s.workflowContext
+		type loadResult struct {
+			state historyi.MutableState
+			err   error
+		}
+		results := make(chan loadResult, 2)
+		load := func() {
+			if err := workflowContext.RLock(t.Context()); err != nil {
+				results <- loadResult{err: err}
+				return
+			}
+			defer workflowContext.RUnlock()
+			state, err := workflowContext.LoadMutableStateToCache(t.Context(), s.mockShard)
+			results <- loadResult{state: state, err: err}
+		}
+		go load()
+		<-readStarted
+		go load()
+		synctest.Wait()
+		close(finishRead)
+		synctest.Wait()
+
+		require.Len(t, results, 2)
+		first, second := <-results, <-results
+		require.NoError(t, first.err)
+		require.NoError(t, second.err)
+		require.Same(t, first.state, second.state)
+		require.Same(t, workflowContext.MutableState, first.state)
+		require.Equal(t, common.EmptyVersion, first.state.(*MutableStateImpl).currentVersion)
+	})
+}
+
+func (s *contextSuite) TestLoadMutableStateToCacheLeavesStaleStateForWriter() {
+	ctx := s.T().Context()
+	failoverVersion := tests.LocalNamespaceEntry.FailoverVersion(tests.WorkflowID)
+	cachedState := s.newContextWithSpeculativeMutableState(failoverVersion + 1)
+	readErr := serviceerror.NewUnavailable("read failed")
+	s.mockShard.Resource.ExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, readErr)
+
+	s.NoError(s.workflowContext.RLock(ctx))
+	defer s.workflowContext.RUnlock()
+	state, err := s.workflowContext.LoadMutableStateToCache(ctx, s.mockShard)
+	s.ErrorIs(err, readErr)
+	s.Nil(state)
+	s.Same(cachedState, s.workflowContext.MutableState)
 }
 
 func (s *contextSuite) TestLoadMutableState_SpeculativeChasmTransitionFailoverVersionChanged() {

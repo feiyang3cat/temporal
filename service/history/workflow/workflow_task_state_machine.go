@@ -13,6 +13,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
+	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
 	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -770,6 +771,31 @@ func (m *workflowTaskStateMachine) skipWorkflowTaskCompletedEvent(workflowTaskTy
 	return true
 }
 
+// updateQueryCache replaces the query cache with the entries reported on this completion, adding
+// answers to buffered queries without arguments for query types the worker did not report.
+func (m *workflowTaskStateMachine) updateQueryCache(request *workflowservice.RespondWorkflowTaskCompletedRequest) {
+	queryCache := slices.Clone(request.GetQueryCache())
+	for queryID, result := range request.GetQueryResults() {
+		if result.GetResultType() != enumspb.QUERY_RESULT_TYPE_ANSWERED {
+			continue
+		}
+		query, err := m.ms.QueryRegistry.GetQueryInput(queryID)
+		if err != nil || len(query.GetQueryArgs().GetPayloads()) > 0 {
+			continue
+		}
+		if slices.ContainsFunc(queryCache, func(entry *querypb.QueryCacheEntry) bool {
+			return entry.GetQueryType() == query.GetQueryType()
+		}) {
+			continue
+		}
+		queryCache = append(queryCache, &querypb.QueryCacheEntry{
+			QueryType: query.GetQueryType(),
+			Answer:    result.GetAnswer(),
+		})
+	}
+	m.ms.executionInfo.QueryCache = queryCache
+}
+
 func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 	workflowTask *historyi.WorkflowTaskInfo,
 	request *workflowservice.RespondWorkflowTaskCompletedRequest,
@@ -782,6 +808,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 	// before calling m.beforeAddWorkflowTaskCompletedEvent() because it will delete workflow task info from mutable state.
 	workflowTaskScheduledStartedEventsCreated := !m.ms.IsTransientWorkflowTask() && workflowTask.Type != enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE
 	m.beforeAddWorkflowTaskCompletedEvent()
+	m.updateQueryCache(request)
 
 	if m.skipWorkflowTaskCompletedEvent(workflowTask.Type, request) {
 		return nil, nil

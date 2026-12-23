@@ -392,6 +392,7 @@ func (s *engine3Suite) TestRecordWorkflowTaskStartedSuccessStickyEnabled_WithInt
 }
 
 func (s *engine3Suite) TestStartWorkflowExecution_BrandNew() {
+	s.expectNoCurrentRunForStartPreCondition()
 	testNamespaceEntry := namespace.NewLocalNamespaceForTest(
 		&persistencespb.NamespaceInfo{Id: tests.NamespaceID.String()}, &persistencespb.NamespaceConfig{Retention: timestamp.DurationFromDays(1)}, "active",
 	)
@@ -530,4 +531,10 @@ func (s *engine3Suite) TestSignalWithStartWorkflowExecution_WorkflowNotExist() {
 	resp, err := s.historyEngine.SignalWithStartWorkflowExecution(context.Background(), sRequest)
 	s.NoError(err)
 	s.NotNil(resp.GetRunId())
+}
+
+// expectNoCurrentRunForStartPreCondition makes the start precondition check fall through to the locked path.
+func (s *engine3Suite) expectNoCurrentRunForStartPreCondition() {
+	s.mockExecutionMgr.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).
+		Return(nil, serviceerror.NewNotFound("")).AnyTimes()
 }

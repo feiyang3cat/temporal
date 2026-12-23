@@ -204,6 +204,36 @@ func (mr *MockWorkflowContextMockRecorder) LoadMutableState(ctx, shardContext an
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadMutableState", reflect.TypeOf((*MockWorkflowContext)(nil).LoadMutableState), ctx, shardContext)
 }
 
+// LoadMutableStateToCache mocks base method.
+func (m *MockWorkflowContext) LoadMutableStateToCache(ctx context.Context, shardContext ShardContext) (MutableState, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadMutableStateToCache", ctx, shardContext)
+	ret0, _ := ret[0].(MutableState)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadMutableStateToCache indicates an expected call of LoadMutableStateToCache.
+func (mr *MockWorkflowContextMockRecorder) LoadMutableStateToCache(ctx, shardContext any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadMutableStateToCache", reflect.TypeOf((*MockWorkflowContext)(nil).LoadMutableStateToCache), ctx, shardContext)
+}
+
+// LoadedUpdateRegistry mocks base method.
+func (m *MockWorkflowContext) LoadedUpdateRegistry(ctx context.Context) (update.Registry, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadedUpdateRegistry", ctx)
+	ret0, _ := ret[0].(update.Registry)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadedUpdateRegistry indicates an expected call of LoadedUpdateRegistry.
+func (mr *MockWorkflowContextMockRecorder) LoadedUpdateRegistry(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadedUpdateRegistry", reflect.TypeOf((*MockWorkflowContext)(nil).LoadedUpdateRegistry), ctx)
+}
+
 // Lock mocks base method.
 func (m *MockWorkflowContext) Lock(ctx context.Context, lockPriority locks.Priority) error {
 	m.ctrl.T.Helper()
@@ -236,6 +266,32 @@ func (mr *MockWorkflowContextMockRecorder) PersistWorkflowEvents(ctx, shardConte
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{ctx, shardContext}, workflowEventsSlice...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PersistWorkflowEvents", reflect.TypeOf((*MockWorkflowContext)(nil).PersistWorkflowEvents), varargs...)
+}
+
+// RLock mocks base method.
+func (m *MockWorkflowContext) RLock(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RLock", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RLock indicates an expected call of RLock.
+func (mr *MockWorkflowContextMockRecorder) RLock(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RLock", reflect.TypeOf((*MockWorkflowContext)(nil).RLock), ctx)
+}
+
+// RUnlock mocks base method.
+func (m *MockWorkflowContext) RUnlock() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RUnlock")
+}
+
+// RUnlock indicates an expected call of RUnlock.
+func (mr *MockWorkflowContextMockRecorder) RUnlock() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RUnlock", reflect.TypeOf((*MockWorkflowContext)(nil).RUnlock))
 }
 
 // ReapplyEvents mocks base method.

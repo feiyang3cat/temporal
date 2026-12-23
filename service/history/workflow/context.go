@@ -35,6 +35,7 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow/update"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -49,6 +50,7 @@ type (
 		testHooks       testhooks.TestHooks
 
 		lock           locks.PrioritySemaphore
+		cacheLoad      *semaphore.Weighted // Serializes access to MutableState among shared lock holders.
 		MutableState   historyi.MutableState
 		updateRegistry update.Registry
 
@@ -107,6 +109,9 @@ type (
 
 var _ historyi.WorkflowContext = (*ContextImpl)(nil)
 
+// A writer takes all permits. Each reader takes one permit.
+const workflowLockPermits = math.MaxInt
+
 // maxWorkflowTaskCompletionPages is the maximum number of pages that can be buffered.
 // This is a safety limit to prevent corrupted requests.
 const maxWorkflowTaskCompletionPages int32 = 1024
@@ -144,7 +149,8 @@ func NewContext(
 		throttledLogger:   log.NewLazyLogger(throttledLogger, tags),
 		metricsHandler:    metricsHandler.WithTags(metrics.OperationTag(metrics.WorkflowContextScope)),
 		config:            config,
-		lock:              locks.NewPrioritySemaphore(1),
+		lock:              locks.NewPrioritySemaphore(workflowLockPermits),
+		cacheLoad:         semaphore.NewWeighted(1),
 		paginationLimiter: paginationLimiter,
 		testHooks:         testHooks,
 	}
@@ -157,18 +163,24 @@ func NewContext(
 	return contextImpl
 }
 
-func (c *ContextImpl) Lock(
-	ctx context.Context,
-	lockPriority locks.Priority,
-) error {
-	return c.lock.Acquire(ctx, lockPriority, 1)
+// Lock acquires exclusive access. Readers and writers use the same FIFO queue.
+func (c *ContextImpl) Lock(ctx context.Context, _ locks.Priority) error {
+	return c.lock.Acquire(ctx, locks.PriorityHigh, workflowLockPermits)
 }
 
-func (c *ContextImpl) TryLock(lockPriority locks.Priority) bool {
-	return c.lock.TryAcquire(lockPriority, 1)
+func (c *ContextImpl) TryLock(_ locks.Priority) bool {
+	return c.lock.TryAcquire(locks.PriorityHigh, workflowLockPermits)
 }
 
 func (c *ContextImpl) Unlock() {
+	c.lock.Release(workflowLockPermits)
+}
+
+func (c *ContextImpl) RLock(ctx context.Context) error {
+	return c.lock.Acquire(ctx, locks.PriorityHigh, 1)
+}
+
+func (c *ContextImpl) RUnlock() {
 	c.lock.Release(1)
 }
 
@@ -449,6 +461,9 @@ func (c *ContextImpl) LoadExecutionStats(ctx context.Context, shardContext histo
 	return c.MutableState.GetExecutionInfo().ExecutionStats, nil
 }
 
+// LoadMutableState requires the write lock. It loads the state, then starts a
+// History transaction. Failover handling can require a persistence write before
+// the state is ready for the caller.
 func (c *ContextImpl) LoadMutableState(ctx context.Context, shardContext historyi.ShardContext) (historyi.MutableState, error) {
 	namespaceEntry, err := shardContext.GetNamespaceRegistry().GetNamespaceByID(
 		namespace.ID(c.workflowKey.NamespaceID),
@@ -457,48 +472,106 @@ func (c *ContextImpl) LoadMutableState(ctx context.Context, shardContext history
 		return nil, err
 	}
 
-	if c.MutableState != nil {
-		// Speculative CHASM changes from an earlier failover version were never replicated. Reload from
-		// the DB so they are not mixed with state written by another cluster.
-		version, pending := c.MutableState.ChasmTree().SpeculativeTransitionFailoverVersion()
-		if pending && version != namespaceEntry.FailoverVersion(c.workflowKey.WorkflowID) {
-			c.Clear()
-		}
+	if c.MutableState != nil && c.hasStaleSpeculativeTransition(namespaceEntry) {
+		c.Clear()
 	}
 
 	if c.MutableState == nil {
-		response, err := getWorkflowExecution(ctx, shardContext, &persistence.GetWorkflowExecutionRequest{
-			ShardID:     shardContext.GetShardID(),
-			NamespaceID: c.workflowKey.NamespaceID,
-			WorkflowID:  c.workflowKey.WorkflowID,
-			RunID:       c.workflowKey.RunID,
-			ArchetypeID: c.archetypeID,
-		})
+		mutableState, err := c.loadMutableStateFromDB(ctx, shardContext, namespaceEntry)
 		if err != nil {
 			return nil, err
 		}
-
-		mutableState, err := NewMutableStateFromDB(
-			shardContext,
-			shardContext.GetEventsCache(),
-			c.logger,
-			namespaceEntry,
-			response.State,
-			response.DBRecordVersion,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// NOTE: we can't not assigned the result directly to c.MutableState like below
-		// c.MutableState, err = NewMutableStateFromDB(...)
-		// Otherwise c.MutableState (an interface) will not be nil, but can point to a nil *MutableStateImpl pointer
-		// returned by NewMutableStateFromDB().
-		// Thus causing NPE (e.g. when calling c.Clear()) or other unexpected behavior.
 		c.MutableState = mutableState
 	}
 
 	mutableStateArchetypeID := c.MutableState.ChasmTree().ArchetypeID()
+	if err := c.validateMutableStateArchetype(shardContext, mutableStateArchetypeID); err != nil {
+		return nil, err
+	}
+	c.archetypeID = mutableStateArchetypeID
+
+	flushBeforeReady, err := c.MutableState.StartTransaction(namespaceEntry)
+	if err != nil {
+		return nil, err
+	}
+	if !flushBeforeReady {
+		return c.MutableState, nil
+	}
+
+	if err = c.UpdateWorkflowExecutionAsActive(ctx, shardContext); err != nil {
+		return nil, err
+	}
+
+	flushBeforeReady, err = c.MutableState.StartTransaction(namespaceEntry)
+	if err != nil {
+		return nil, err
+	}
+	if flushBeforeReady {
+		return nil, serviceerror.NewInternal("Context counter flushBeforeReady status after loading mutable state from DB")
+	}
+
+	return c.MutableState, nil
+}
+
+// LoadMutableStateToCache shares the DB load and archetype validation with
+// LoadMutableState. It can run under the read lock because concurrent readers
+// serialize cache population and use the returned state without starting a
+// History transaction.
+func (c *ContextImpl) LoadMutableStateToCache(ctx context.Context, shardContext historyi.ShardContext) (historyi.MutableState, error) {
+	namespaceEntry, err := shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(c.workflowKey.NamespaceID))
+	if err != nil {
+		return nil, err
+	}
+	if err := c.cacheLoad.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer c.cacheLoad.Release(1)
+
+	mutableState := c.MutableState
+	if mutableState == nil || c.hasStaleSpeculativeTransition(namespaceEntry) {
+		loadedState, err := c.loadMutableStateFromDB(ctx, shardContext, namespaceEntry)
+		if err != nil {
+			return nil, err
+		}
+		mutableState = loadedState
+	}
+	if err := c.validateMutableStateArchetype(shardContext, mutableState.ChasmTree().ArchetypeID()); err != nil {
+		return nil, err
+	}
+	// An existing state may still be in use by other readers. Its speculative state is cleared under the write lock.
+	if c.MutableState == nil {
+		c.MutableState = mutableState
+	}
+	return mutableState, nil
+}
+
+func (c *ContextImpl) hasStaleSpeculativeTransition(namespaceEntry *namespace.Namespace) bool {
+	version, pending := c.MutableState.ChasmTree().SpeculativeTransitionFailoverVersion()
+	return pending && version != namespaceEntry.FailoverVersion(c.workflowKey.WorkflowID)
+}
+
+// loadMutableStateFromDB reads the persisted execution and builds its in-memory state.
+// The caller handles caching and transaction initialization.
+func (c *ContextImpl) loadMutableStateFromDB(
+	ctx context.Context,
+	shardContext historyi.ShardContext,
+	namespaceEntry *namespace.Namespace,
+) (*MutableStateImpl, error) {
+	response, err := getWorkflowExecution(ctx, shardContext, &persistence.GetWorkflowExecutionRequest{
+		ShardID:     shardContext.GetShardID(),
+		NamespaceID: c.workflowKey.NamespaceID,
+		WorkflowID:  c.workflowKey.WorkflowID,
+		RunID:       c.workflowKey.RunID,
+		ArchetypeID: c.archetypeID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return NewMutableStateFromDB(shardContext, shardContext.GetEventsCache(), c.logger, namespaceEntry,
+		response.State, response.DBRecordVersion)
+}
+
+func (c *ContextImpl) validateMutableStateArchetype(shardContext historyi.ShardContext, mutableStateArchetypeID chasm.ArchetypeID) error {
 	if c.archetypeID != chasm.UnspecifiedArchetypeID && c.archetypeID != mutableStateArchetypeID {
 		chasmRegistry := shardContext.ChasmRegistry()
 		contextArchetype, ok := chasmRegistry.ComponentFqnByID(c.archetypeID)
@@ -515,39 +588,14 @@ func (c *ContextImpl) LoadMutableState(ctx context.Context, shardContext history
 			tag.Archetype(contextArchetype),
 			tag.String("mutable-state-archetype", mutableStateArchetype),
 		)
-		return nil, serviceerror.NewNotFoundf(
+		return serviceerror.NewNotFoundf(
 			"CHASM Archetype missmatch for %v, expected: %s, actual: %s",
 			c.workflowKey,
 			contextArchetype,
 			mutableStateArchetype,
 		)
 	}
-	c.archetypeID = mutableStateArchetypeID
-
-	flushBeforeReady, err := c.MutableState.StartTransaction(namespaceEntry)
-	if err != nil {
-		return nil, err
-	}
-	if !flushBeforeReady {
-		return c.MutableState, nil
-	}
-
-	if err = c.UpdateWorkflowExecutionAsActive(
-		ctx,
-		shardContext,
-	); err != nil {
-		return nil, err
-	}
-
-	flushBeforeReady, err = c.MutableState.StartTransaction(namespaceEntry)
-	if err != nil {
-		return nil, err
-	}
-	if flushBeforeReady {
-		return nil, serviceerror.NewInternal("Context counter flushBeforeReady status after loading mutable state from DB")
-	}
-
-	return c.MutableState, nil
+	return nil
 }
 
 func (c *ContextImpl) PersistWorkflowEvents(
@@ -1515,6 +1563,19 @@ func (c *ContextImpl) UpdateRegistry(ctx context.Context) update.Registry {
 		)
 	}
 	return c.updateRegistry
+}
+
+func (c *ContextImpl) LoadedUpdateRegistry(ctx context.Context) (update.Registry, error) {
+	if err := c.cacheLoad.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer c.cacheLoad.Release(1)
+
+	if c.updateRegistry == nil || c.MutableState == nil ||
+		c.updateRegistry.FailoverVersion() != c.MutableState.GetCurrentVersion() {
+		return nil, nil
+	}
+	return c.updateRegistry, nil
 }
 
 // Returns true if execution is forced terminated

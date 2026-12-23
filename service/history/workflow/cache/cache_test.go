@@ -669,11 +669,94 @@ func (s *workflowCacheSuite) TestCacheImpl_lockWorkflowExecution() {
 				s.NoError(err)
 			}
 
-			if err := c.(*cacheImpl).lockWorkflowExecution(ctx, workflowCtx, cacheKey, locks.PriorityHigh); (err != nil) != tt.wantErr {
+			lockFn := func(ctx context.Context) error { return workflowCtx.Lock(ctx, locks.PriorityHigh) }
+			if err := c.(*cacheImpl).lockWorkflowExecution(ctx, cacheKey, lockFn); (err != nil) != tt.wantErr {
 				s.T().Errorf("cacheImpl.lockWorkflowExecution() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
 	}
+}
+
+func (s *workflowCacheSuite) TestCacheImpl_TryGetOrCreateChasmExecution() {
+	s.cache = NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler, testhooks.TestHooks{})
+	namespaceID := namespace.ID("test_namespace_id")
+	ctx := context.Background()
+
+	s.Run("rejects missing run ID", func() {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "wid"}
+		_, _, _, err := s.cache.TryGetOrCreateChasmExecution(s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID, locks.PriorityHigh)
+		var invalidArgErr *serviceerror.InvalidArgument
+		s.ErrorAs(err, &invalidArgErr)
+	})
+
+	s.Run("free lock is acquired", func() {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "wid", RunId: uuid.NewString()}
+		wfContext, release, acquired, err := s.cache.TryGetOrCreateChasmExecution(s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID, locks.PriorityHigh)
+		s.NoError(err)
+		s.True(acquired)
+		s.False(wfContext.TryLock(locks.PriorityHigh))
+		release(nil)
+		s.True(wfContext.TryLock(locks.PriorityHigh))
+		wfContext.Unlock()
+	})
+
+	s.Run("held lock is not waited for", func() {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "wid", RunId: uuid.NewString()}
+		_, readerRelease, err := s.cache.GetOrCreateChasmExecutionWithReadLock(ctx, s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID)
+		s.NoError(err)
+		defer readerRelease(nil)
+
+		_, _, acquired, err := s.cache.TryGetOrCreateChasmExecution(s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID, locks.PriorityHigh)
+		s.NoError(err)
+		s.False(acquired)
+	})
+}
+
+func (s *workflowCacheSuite) TestCacheImpl_GetOrCreateChasmExecutionWithReadLock() {
+	s.cache = NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler, testhooks.TestHooks{})
+	namespaceID := namespace.ID("test_namespace_id")
+	ctx := context.Background()
+
+	s.Run("rejects missing run ID", func() {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "wid"}
+		_, _, err := s.cache.GetOrCreateChasmExecutionWithReadLock(ctx, s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID)
+		var invalidArgErr *serviceerror.InvalidArgument
+		s.ErrorAs(err, &invalidArgErr)
+	})
+
+	s.Run("readers share the lock and release keeps the state", func() {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "wid", RunId: uuid.NewString()}
+		mockMS := historyi.NewMockMutableState(s.controller)
+
+		ctx1, release1, err := s.cache.GetOrCreateChasmExecutionWithReadLock(ctx, s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID)
+		s.NoError(err)
+		ctx1.(*workflow.ContextImpl).MutableState = mockMS
+		ctx2, release2, err := s.cache.GetOrCreateChasmExecutionWithReadLock(ctx, s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID)
+		s.NoError(err)
+		s.Same(ctx1, ctx2)
+		s.False(ctx1.TryLock(locks.PriorityHigh))
+
+		release1(errors.New("reader error"))
+		release1(nil)
+		s.False(ctx1.TryLock(locks.PriorityHigh))
+		release2(nil)
+
+		s.Same(mockMS, ctx1.(*workflow.ContextImpl).MutableState)
+		s.True(ctx1.TryLock(locks.PriorityHigh))
+		ctx1.Unlock()
+	})
+
+	s.Run("lock timeout", func() {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "wid", RunId: uuid.NewString()}
+		_, writerRelease, err := s.cache.GetOrCreateChasmExecution(ctx, s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID, locks.PriorityHigh)
+		s.NoError(err)
+		defer writerRelease(nil)
+
+		timeoutCtx, cancel := context.WithTimeout(headers.SetCallerType(ctx, headers.CallerTypeAPI), time.Second)
+		defer cancel()
+		_, _, err = s.cache.GetOrCreateChasmExecutionWithReadLock(timeoutCtx, s.mockShard, namespaceID, execution, chasm.WorkflowArchetypeID)
+		s.ErrorIs(err, consts.ErrResourceExhaustedBusyWorkflow)
+	})
 }
 
 func (s *workflowCacheSuite) TestCacheImpl_RejectsRequestWhenAtLimitSimple() {

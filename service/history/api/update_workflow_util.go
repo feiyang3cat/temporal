@@ -5,6 +5,7 @@ import (
 
 	clockspb "go.temporal.io/server/api/clock/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/locks"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -32,6 +33,43 @@ func GetAndUpdateWorkflowWithNew(
 	defer func() { workflowLease.GetReleaseFn()(retError) }()
 
 	return UpdateWorkflowWithNew(shard, ctx, workflowLease, action, newWorkflowFn)
+}
+
+// GetAndUpdateWorkflowWithPreCondition runs action directly when the write lock is free. Otherwise it runs
+// preCondition through WorkflowPreConditionCheck first, and returns a non-nil result without running action.
+func GetAndUpdateWorkflowWithPreCondition(
+	ctx context.Context,
+	reqClock *clockspb.VectorClock,
+	workflowKey definition.WorkflowKey,
+	preCondition WorkflowPreConditionHandler,
+	action UpdateWorkflowActionFunc,
+	newWorkflowFn func() (historyi.WorkflowContext, historyi.MutableState, error),
+	shard historyi.ShardContext,
+	workflowConsistencyChecker WorkflowConsistencyChecker,
+) (_ any, retError error) {
+	workflowLease, err := workflowConsistencyChecker.TryGetWorkflowLease(ctx, reqClock, workflowKey, chasm.WorkflowArchetypeID)
+	if err != nil {
+		return nil, err
+	}
+	if workflowLease == nil {
+		result, err := workflowConsistencyChecker.WorkflowPreConditionCheck(
+			ctx,
+			reqClock,
+			workflowKey,
+			chasm.WorkflowArchetypeID,
+			preCondition,
+		)
+		if err != nil || result != nil {
+			return result, err
+		}
+		workflowLease, err = workflowConsistencyChecker.GetWorkflowLease(ctx, reqClock, workflowKey, locks.PriorityHigh)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer func() { workflowLease.GetReleaseFn()(retError) }()
+
+	return nil, UpdateWorkflowWithNew(shard, ctx, workflowLease, action, newWorkflowFn)
 }
 
 func GetAndUpdateWorkflowWithConsistencyCheck(

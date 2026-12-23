@@ -2,6 +2,7 @@ package signalworkflow
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -83,9 +84,14 @@ func (s *signalWorkflowSuite) SetupTest() {
 
 	s.currentContext = historyi.NewMockWorkflowContext(s.controller)
 	s.currentContext.EXPECT().LoadMutableState(gomock.Any(), s.shardContext).Return(s.currentMutableState, nil).AnyTimes()
+	s.currentContext.EXPECT().LoadMutableStateToCache(gomock.Any(), s.shardContext).Return(s.currentMutableState, nil).AnyTimes()
 
 	s.workflowCache = wcache.NewMockCache(s.controller)
 	s.workflowCache.EXPECT().GetOrCreateChasmExecution(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), chasm.WorkflowArchetypeID, locks.PriorityHigh).
+		Return(s.currentContext, wcache.NoopReleaseFn, nil).AnyTimes()
+	s.workflowCache.EXPECT().TryGetOrCreateChasmExecution(gomock.Any(), gomock.Any(), gomock.Any(), chasm.WorkflowArchetypeID, locks.PriorityHigh).
+		Return(nil, nil, false, nil).AnyTimes()
+	s.workflowCache.EXPECT().GetOrCreateChasmExecutionWithReadLock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), chasm.WorkflowArchetypeID).
 		Return(s.currentContext, wcache.NoopReleaseFn, nil).AnyTimes()
 
 	s.workflowConsistencyChecker = api.NewWorkflowConsistencyChecker(
@@ -160,4 +166,62 @@ func (s *signalWorkflowSuite) TestSignalWorkflow_DuplicateRequestID_LogsDroppedL
 			"link-count":      1,
 		},
 	})
+}
+
+func TestCheckSignalRequest(t *testing.T) {
+	t.Parallel()
+
+	const requestID = "request-id"
+	parent := &commonpb.WorkflowExecution{WorkflowId: "parent-workflow-id", RunId: "parent-run-id"}
+	validateErr := errors.New("signal limit")
+	for _, tc := range []struct {
+		name              string
+		requestID         string
+		signalRequested   bool
+		running           bool
+		validateErr       error
+		childWorkflowOnly bool
+		externalExecution *commonpb.WorkflowExecution
+		wantDeduplicated  bool
+		wantErr           error
+	}{
+		{name: "running workflow", running: true},
+		{name: "duplicate request ID", requestID: requestID, signalRequested: true, wantDeduplicated: true},
+		{name: "new request ID", requestID: requestID, running: true},
+		{name: "closed workflow", wantErr: consts.ErrWorkflowCompleted},
+		{name: "validation fails", running: true, validateErr: validateErr, wantErr: validateErr},
+		{
+			name:              "parent mismatch",
+			running:           true,
+			childWorkflowOnly: true,
+			externalExecution: &commonpb.WorkflowExecution{WorkflowId: "other-workflow-id", RunId: "parent-run-id"},
+			wantErr:           consts.ErrWorkflowParent,
+		},
+		{name: "parent match", running: true, childWorkflowOnly: true, externalExecution: parent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mutableState := historyi.NewMockMutableState(gomock.NewController(t))
+			mutableState.EXPECT().IsSignalRequested(requestID).Return(tc.signalRequested).AnyTimes()
+			mutableState.EXPECT().IsWorkflowExecutionRunning().Return(tc.running).AnyTimes()
+			mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+				ParentWorkflowId: parent.GetWorkflowId(),
+				ParentRunId:      parent.GetRunId(),
+			}).AnyTimes()
+			request := &workflowservice.SignalWorkflowExecutionRequest{RequestId: tc.requestID}
+
+			deduplicated, err := checkSignalRequest(
+				nil,
+				tests.NamespaceID,
+				mutableState,
+				request,
+				tc.childWorkflowOnly,
+				tc.externalExecution,
+				func() error { return tc.validateErr },
+			)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.wantDeduplicated, deduplicated)
+		})
+	}
 }

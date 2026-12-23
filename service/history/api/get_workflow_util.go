@@ -11,6 +11,7 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/definition"
@@ -276,22 +277,19 @@ func GetMutableState(
 		)
 	}
 
-	workflowLease, err := workflowConsistencyChecker.GetWorkflowLease(
+	workflowLease, err := workflowConsistencyChecker.GetWorkflowReadLease(
 		ctx,
 		nil,
+		nil,
 		workflowKey,
-		locks.PriorityHigh,
+		chasm.WorkflowArchetypeID,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { workflowLease.GetReleaseFn()(retError) }()
 
-	mutableState, err := workflowLease.GetContext().LoadMutableState(ctx, shardContext)
-	if err != nil {
-		return nil, err
-	}
-	return MutableStateToGetResponse(mutableState)
+	return MutableStateToGetResponse(workflowLease.GetMutableState())
 }
 
 func GetMutableStateWithConsistencyCheck(
@@ -310,7 +308,7 @@ func GetMutableStateWithConsistencyCheck(
 		)
 	}
 
-	workflowLease, err := workflowConsistencyChecker.GetWorkflowLeaseWithConsistencyCheck(
+	workflowLease, err := workflowConsistencyChecker.GetWorkflowReadLease(
 		ctx,
 		nil,
 		func(mutableState historyi.MutableState) bool {
@@ -334,18 +332,14 @@ func GetMutableStateWithConsistencyCheck(
 			return currentVersion < lastVersionHistoryItem.GetVersion()
 		},
 		workflowKey,
-		locks.PriorityHigh,
+		chasm.WorkflowArchetypeID,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { workflowLease.GetReleaseFn()(retError) }()
 
-	mutableState, err := workflowLease.GetContext().LoadMutableState(ctx, shardContext)
-	if err != nil {
-		return nil, err
-	}
-	return MutableStateToGetResponse(mutableState)
+	return MutableStateToGetResponse(workflowLease.GetMutableState())
 }
 
 func MutableStateToGetResponse(

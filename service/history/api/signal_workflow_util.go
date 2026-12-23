@@ -22,13 +22,10 @@ func ValidateSignal(
 ) error {
 	config := shard.GetConfig()
 	namespaceEntry := mutableState.GetNamespaceEntry()
-	namespaceID := namespaceEntry.ID().String()
 	namespaceName := namespaceEntry.Name().String()
 	workflowID := mutableState.GetExecutionInfo().WorkflowId
 	runID := mutableState.GetExecutionState().RunId
 
-	executionInfo := mutableState.GetExecutionInfo()
-	maxAllowedSignals := config.MaximumSignalsPerExecution(namespaceName)
 	blobSizeLimitWarn := config.BlobSizeLimitWarn(namespaceName)
 	blobSizeLimitError := config.BlobSizeLimitError(namespaceName)
 
@@ -49,6 +46,17 @@ func ValidateSignal(
 	); err != nil {
 		return err
 	}
+	return ValidateSignalAgainstMutableState(shard, mutableState)
+}
+
+// ValidateSignalAgainstMutableState is the part of ValidateSignal that does not look at the signal request.
+func ValidateSignalAgainstMutableState(shard historyi.ShardContext, mutableState historyi.MutableState) error {
+	namespaceEntry := mutableState.GetNamespaceEntry()
+	namespaceID := namespaceEntry.ID().String()
+	workflowID := mutableState.GetExecutionInfo().WorkflowId
+	runID := mutableState.GetExecutionState().RunId
+	executionInfo := mutableState.GetExecutionInfo()
+	maxAllowedSignals := shard.GetConfig().MaximumSignalsPerExecution(namespaceEntry.Name().String())
 
 	if maxAllowedSignals > 0 && int(executionInfo.SignalCount) >= maxAllowedSignals {
 		shard.GetLogger().Info("Execution limit reached for maximum signals",

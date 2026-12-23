@@ -27,12 +27,21 @@ type (
 		GetArchetypeID() chasm.ArchetypeID
 
 		LoadMutableState(ctx context.Context, shardContext ShardContext) (MutableState, error)
+		// LoadMutableStateToCache can be called with the read or write lock held. It does not start a transaction.
+		// Callers must treat the returned state as read-only and use it only while holding the lock.
+		LoadMutableStateToCache(ctx context.Context, shardContext ShardContext) (MutableState, error)
 		LoadExecutionStats(ctx context.Context, shardContext ShardContext) (*persistencespb.ExecutionStats, error)
 		Clear()
 
+		// These methods acquire and release the exclusive write lock.
 		Lock(ctx context.Context, lockPriority locks.Priority) error
 		TryLock(lockPriority locks.Priority) bool
 		Unlock()
+
+		// RLock acquires shared access for read-only operations.
+		// LoadMutableState can start a transaction and requires exclusive access.
+		RLock(ctx context.Context) error
+		RUnlock()
 
 		IsDirty() bool
 
@@ -130,6 +139,9 @@ type (
 		) error
 		// TODO (alex-update): move this from workflow context.
 		UpdateRegistry(ctx context.Context) update.Registry
+		// LoadedUpdateRegistry is UpdateRegistry for a read lock holder: it returns nil instead of creating
+		// or replacing the registry.
+		LoadedUpdateRegistry(ctx context.Context) (update.Registry, error)
 
 		// AppendTaskCompletionPage buffers an intermediate page's commands, keyed by
 		// page number. The buffer lives on the cached context and is reclaimed by

@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	clockspb "go.temporal.io/server/api/clock/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/namespace"
@@ -37,6 +38,11 @@ type (
 			reqClock *clockspb.VectorClock,
 			workflowKey definition.WorkflowKey,
 			lockPriority locks.Priority,
+		) (api.WorkflowLease, error)
+		GetWorkflowReadLeaseFunc func(
+			ctx context.Context,
+			reqClock *clockspb.VectorClock,
+			workflowKey definition.WorkflowKey,
 		) (api.WorkflowLease, error)
 	}
 
@@ -73,6 +79,16 @@ func (m mockWFConsistencyChecker) GetWorkflowLease(
 	return m.GetWorkflowContextFunc(ctx, clock, wfKey, prio)
 }
 
+func (m mockWFConsistencyChecker) GetWorkflowReadLease(
+	ctx context.Context,
+	clock *clockspb.VectorClock,
+	_ api.MutableStateConsistencyPredicate,
+	wfKey definition.WorkflowKey,
+	_ chasm.ArchetypeID,
+) (api.WorkflowLease, error) {
+	return m.GetWorkflowReadLeaseFunc(ctx, clock, wfKey)
+}
+
 func (m mockWorkflowLeaseCtx) GetReleaseFn() historyi.ReleaseWorkflowContextFunc {
 	return m.GetReleaseFnFn()
 }
@@ -97,6 +113,10 @@ func TestPollOutcome(t *testing.T) {
 	wfCtx := historyi.NewMockWorkflowContext(mockController)
 	wfCtx.EXPECT().GetWorkflowKey().Return(definition.WorkflowKey{NamespaceID: namespaceId, WorkflowID: workflowId, RunID: runId}).AnyTimes()
 	wfCtx.EXPECT().UpdateRegistry(gomock.Any()).Return(reg).AnyTimes()
+	var loadedReg update.Registry = reg
+	wfCtx.EXPECT().LoadedUpdateRegistry(gomock.Any()).DoAndReturn(
+		func(context.Context) (update.Registry, error) { return loadedReg, nil },
+	).AnyTimes()
 
 	// wfLock stands in for the workflow lock: it is held from lease acquisition until release, and the
 	// test holds it while mutating an Update, as the real Update API does.
@@ -107,6 +127,7 @@ func TestPollOutcome(t *testing.T) {
 			return wfCtx
 		},
 	}
+	var writeLeases, readLeases int
 	wfcc := mockWFConsistencyChecker{
 		GetWorkflowContextFunc: func(
 			ctx context.Context,
@@ -115,6 +136,16 @@ func TestPollOutcome(t *testing.T) {
 			lockPriority locks.Priority,
 		) (api.WorkflowLease, error) {
 			wfLock.Lock()
+			writeLeases++
+			return apiCtx, nil
+		},
+		GetWorkflowReadLeaseFunc: func(
+			ctx context.Context,
+			reqClock *clockspb.VectorClock,
+			workflowKey definition.WorkflowKey,
+		) (api.WorkflowLease, error) {
+			wfLock.Lock()
+			readLeases++
 			return apiCtx, nil
 		},
 	}
@@ -150,6 +181,30 @@ func TestPollOutcome(t *testing.T) {
 		_, err := pollupdate.Invoke(context.TODO(), &req, shardContext, wfcc)
 		var notfound *serviceerror.NotFound
 		require.ErrorAs(t, err, &notfound)
+	})
+	t.Run("loaded registry is read under the read lock", func(t *testing.T) {
+		reg.FindFunc = func(ctx context.Context, updateID string) *update.Update {
+			return nil
+		}
+		writeLeases, readLeases = 0, 0
+		_, err := pollupdate.Invoke(context.TODO(), &req, shardContext, wfcc)
+		var notfound *serviceerror.NotFound
+		require.ErrorAs(t, err, &notfound)
+		require.Equal(t, 1, readLeases)
+		require.Equal(t, 0, writeLeases)
+	})
+	t.Run("registry not loaded falls back to the write lock", func(t *testing.T) {
+		reg.FindFunc = func(ctx context.Context, updateID string) *update.Update {
+			return nil
+		}
+		loadedReg = nil
+		defer func() { loadedReg = reg }()
+		writeLeases, readLeases = 0, 0
+		_, err := pollupdate.Invoke(context.TODO(), &req, shardContext, wfcc)
+		var notfound *serviceerror.NotFound
+		require.ErrorAs(t, err, &notfound)
+		require.Equal(t, 1, readLeases)
+		require.Equal(t, 1, writeLeases)
 	})
 	t.Run("context deadline expiry before server-imposed deadline expiry", func(t *testing.T) {
 		reg.FindFunc = func(ctx context.Context, updateID string) *update.Update {

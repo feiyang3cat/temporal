@@ -975,6 +975,11 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if err := w.opaque(ctx, p.field("PersistenceMetadata", "temporal.server.api.persistence.v1.WorkflowExecutionInfo.persistence_metadata"), o.GetPersistenceMetadata()); err != nil {
 				return err
 			}
+			for i, v := range o.GetQueryCache() {
+				if err := w.visitPublic(ctx, p.field("QueryCache", "temporal.server.api.persistence.v1.WorkflowExecutionInfo.query_cache").index(i), v); err != nil {
+					return err
+				}
+			}
 		case *persistence.WorkflowMutableState:
 			if o == nil {
 				continue
