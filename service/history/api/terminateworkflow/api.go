@@ -3,6 +3,7 @@ package terminateworkflow
 import (
 	"context"
 
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/namespace"
@@ -34,7 +35,7 @@ func Invoke(
 		runID = ""
 	}
 
-	err = api.GetAndUpdateWorkflowWithNew(
+	preConditionResult, err := api.GetAndUpdateWorkflowWithPreCondition(
 		ctx,
 		nil,
 		definition.NewWorkflowKey(
@@ -42,26 +43,13 @@ func Invoke(
 			workflowID,
 			runID,
 		),
+		func(mutableState historyi.MutableState) any {
+			return checkTerminateRequest(mutableState, firstExecutionRunID, childWorkflowOnly, parentExecution)
+		},
 		func(workflowLease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
 			mutableState := workflowLease.GetMutableState()
-			if !mutableState.IsWorkflowExecutionRunning() {
-				return nil, consts.ErrWorkflowCompleted
-			}
-
-			// There is a workflow execution currently running with the WorkflowID.
-			// If user passed in a FirstExecutionRunID with the request to allow terminate to work across runs then
-			// let's compare the FirstExecutionRunID on the request to make sure we terminate the correct workflow
-			// execution.
-			executionInfo := mutableState.GetExecutionInfo()
-			if len(firstExecutionRunID) > 0 && executionInfo.FirstExecutionRunId != firstExecutionRunID {
-				return nil, consts.ErrWorkflowExecutionNotFound
-			}
-
-			if childWorkflowOnly {
-				if parentExecution.GetWorkflowId() != executionInfo.ParentWorkflowId ||
-					parentExecution.GetRunId() != executionInfo.ParentRunId {
-					return nil, consts.ErrWorkflowParent
-				}
+			if err := checkTerminateRequest(mutableState, firstExecutionRunID, childWorkflowOnly, parentExecution); err != nil {
+				return nil, err
 			}
 
 			return api.UpdateWorkflowTerminate, workflow.TerminateWorkflow(
@@ -80,5 +68,36 @@ func Invoke(
 	if err != nil {
 		return nil, err
 	}
+	if preConditionErr, ok := preConditionResult.(error); ok {
+		return nil, preConditionErr
+	}
 	return &historyservice.TerminateWorkflowExecutionResponse{}, nil
+}
+
+func checkTerminateRequest(
+	mutableState historyi.MutableState,
+	firstExecutionRunID string,
+	childWorkflowOnly bool,
+	parentExecution *commonpb.WorkflowExecution,
+) error {
+	if !mutableState.IsWorkflowExecutionRunning() {
+		return consts.ErrWorkflowCompleted
+	}
+
+	// There is a workflow execution currently running with the WorkflowID.
+	// If user passed in a FirstExecutionRunID with the request to allow terminate to work across runs then
+	// let's compare the FirstExecutionRunID on the request to make sure we terminate the correct workflow
+	// execution.
+	executionInfo := mutableState.GetExecutionInfo()
+	if len(firstExecutionRunID) > 0 && executionInfo.FirstExecutionRunId != firstExecutionRunID {
+		return consts.ErrWorkflowExecutionNotFound
+	}
+
+	if childWorkflowOnly {
+		if parentExecution.GetWorkflowId() != executionInfo.ParentWorkflowId ||
+			parentExecution.GetRunId() != executionInfo.ParentRunId {
+			return consts.ErrWorkflowParent
+		}
+	}
+	return nil
 }

@@ -3,6 +3,7 @@ package requestcancelworkflow
 import (
 	"context"
 
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/namespace"
@@ -33,7 +34,7 @@ func Invoke(
 		runID = ""
 	}
 
-	err = api.GetAndUpdateWorkflowWithNew(
+	preConditionResult, err := api.GetAndUpdateWorkflowWithPreCondition(
 		ctx,
 		nil,
 		definition.NewWorkflowKey(
@@ -41,38 +42,23 @@ func Invoke(
 			workflowID,
 			runID,
 		),
+		func(mutableState historyi.MutableState) any {
+			alreadyDone, err := checkCancelRequest(mutableState, firstExecutionRunID, childWorkflowOnly, parentExecution)
+			if err != nil {
+				return err
+			}
+			if alreadyDone {
+				return &historyservice.RequestCancelWorkflowExecutionResponse{}
+			}
+			return nil
+		},
 		func(workflowLease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
 			mutableState := workflowLease.GetMutableState()
-			if !mutableState.IsWorkflowExecutionRunning() {
-				// the request to cancel this workflow is a success even
-				// if the target workflow has already finished
-				return &api.UpdateWorkflowAction{
-					Noop:               true,
-					CreateWorkflowTask: false,
-				}, nil
+			alreadyDone, err := checkCancelRequest(mutableState, firstExecutionRunID, childWorkflowOnly, parentExecution)
+			if err != nil {
+				return nil, err
 			}
-
-			// There is a workflow execution currently running with the WorkflowID.
-			// If user passed in a FirstExecutionRunID with the request to allow cancel to work across runs then
-			// let's compare the FirstExecutionRunID on the request to make sure we cancel the correct workflow
-			// execution.
-			executionInfo := mutableState.GetExecutionInfo()
-			if len(firstExecutionRunID) > 0 && executionInfo.FirstExecutionRunId != firstExecutionRunID {
-				return nil, consts.ErrWorkflowExecutionNotFound
-			}
-
-			if childWorkflowOnly {
-				parentWorkflowID := executionInfo.ParentWorkflowId
-				parentRunID := executionInfo.ParentRunId
-				if parentExecution.GetWorkflowId() != parentWorkflowID ||
-					parentExecution.GetRunId() != parentRunID {
-					return nil, consts.ErrWorkflowParent
-				}
-			}
-
-			isCancelRequested := mutableState.IsCancelRequested()
-			if isCancelRequested {
-				// since cancellation is idempotent
+			if alreadyDone {
 				return &api.UpdateWorkflowAction{
 					Noop:               true,
 					CreateWorkflowTask: false,
@@ -92,5 +78,43 @@ func Invoke(
 	if err != nil {
 		return nil, err
 	}
+	if preConditionErr, ok := preConditionResult.(error); ok {
+		return nil, preConditionErr
+	}
 	return &historyservice.RequestCancelWorkflowExecutionResponse{}, nil
+}
+
+// checkCancelRequest returns alreadyDone when the request succeeds without changing the workflow.
+func checkCancelRequest(
+	mutableState historyi.MutableState,
+	firstExecutionRunID string,
+	childWorkflowOnly bool,
+	parentExecution *commonpb.WorkflowExecution,
+) (alreadyDone bool, err error) {
+	if !mutableState.IsWorkflowExecutionRunning() {
+		// the request to cancel this workflow is a success even
+		// if the target workflow has already finished
+		return true, nil
+	}
+
+	// There is a workflow execution currently running with the WorkflowID.
+	// If user passed in a FirstExecutionRunID with the request to allow cancel to work across runs then
+	// let's compare the FirstExecutionRunID on the request to make sure we cancel the correct workflow
+	// execution.
+	executionInfo := mutableState.GetExecutionInfo()
+	if len(firstExecutionRunID) > 0 && executionInfo.FirstExecutionRunId != firstExecutionRunID {
+		return false, consts.ErrWorkflowExecutionNotFound
+	}
+
+	if childWorkflowOnly {
+		parentWorkflowID := executionInfo.ParentWorkflowId
+		parentRunID := executionInfo.ParentRunId
+		if parentExecution.GetWorkflowId() != parentWorkflowID ||
+			parentExecution.GetRunId() != parentRunID {
+			return false, consts.ErrWorkflowParent
+		}
+	}
+
+	// since cancellation is idempotent
+	return mutableState.IsCancelRequested(), nil
 }
